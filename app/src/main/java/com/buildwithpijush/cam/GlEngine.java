@@ -5,6 +5,7 @@ import android.opengl.EGLSurface;
 import android.opengl.GLES20;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.SystemClock;
 import android.util.Log;
 import android.view.Surface;
 
@@ -141,6 +142,7 @@ final class GlEngine {
                 egl.makeCurrent(previewSurf);
             }
             if (surface != null) {
+                lastEncTs = 0;
                 try {
                     encSurf = egl.window(surface);
                 } catch (Exception e) {
@@ -237,13 +239,33 @@ final class GlEngine {
                 pp.soften = soften;
                 pp.bars = bars;
                 ren.draw(oesTex, GradeRenderer.FLIP_Y, bufW, bufH, pp);
-                egl.presentationTime(encSurf, ts);
+                egl.presentationTime(encSurf, encoderTime(ts));
                 egl.swap(encSurf);
                 egl.makeCurrent(previewSurf);
             }
         } catch (Exception e) {
             Log.e(TAG, "draw", e);
         }
+    }
+
+    private long lastEncTs = 0;
+
+    /**
+     * Camera frames are often stamped with the "since boot, including sleep" clock, but the
+     * recorder's audio uses the "since boot, without sleep" clock. Without this the two tracks are
+     * hours apart and the video shows one frozen frame with a huge length.
+     */
+    private long encoderTime(long camTs) {
+        long now = System.nanoTime();
+        long boot = SystemClock.elapsedRealtimeNanos();
+        long t = camTs;
+        if (Math.abs(t - now) > 500_000_000L && Math.abs(t - boot) < 2_000_000_000L) {
+            t = camTs - (boot - now);
+        }
+        if (t <= 0 || Math.abs(t - now) > 2_000_000_000L) t = now;
+        if (t <= lastEncTs) t = lastEncTs + 1_000;
+        lastEncTs = t;
+        return t;
     }
 
     private void measure() {
