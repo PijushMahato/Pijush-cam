@@ -2,6 +2,9 @@ package com.buildwithpijush.cam;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.pm.PackageManager;
@@ -39,6 +42,7 @@ import android.media.MediaCodecList;
 import android.media.MediaFormat;
 import android.media.MediaRecorder;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
@@ -64,6 +68,7 @@ import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -75,9 +80,11 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 /**
  * PijushCam - a single-file Camera2 app:
@@ -99,11 +106,15 @@ public class MainActivity extends Activity {
     private static final int[] BITRATES_MBPS = {20, 50, 100, 150, 200};
 
     static class CamInfo {
-        String id;
+        String openId;      // camera id passed to openCamera()
+        String physId;      // non-null = stream straight from this physical lens of a logical camera
+        boolean logical;    // multi-lens camera that switches lenses itself while zooming
         int facing;
         float focal35;
+        float sensorArea;
         boolean raw;
         boolean manual;
+        Range<Float> zoom;
         String label;
     }
 
@@ -111,6 +122,7 @@ public class MainActivity extends Activity {
         boolean wantRaw, wantJpeg, rawDone, jpegDone;
         int orient;
         String base;
+        String physId;
         CameraCharacteristics chars;
         TotalCaptureResult result;
         Image raw;
@@ -293,53 +305,70 @@ public class MainActivity extends Activity {
     // Camera discovery
     // =====================================================================
 
+    private final StringBuilder diag = new StringBuilder();
+
+    private static boolean isLogical(CameraCharacteristics c) {
+        return contains(c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES),
+                CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA);
+    }
+
     private void discoverCameras() {
         cams.clear();
-        LinkedHashSet<String> ids = new LinkedHashSet<>();
+        diag.setLength(0);
+        diag.append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
+                .append("  Android ").append(Build.VERSION.RELEASE).append("\n\n");
+
+        LinkedHashSet<String> publicIds = new LinkedHashSet<>();
         try {
-            ids.addAll(Arrays.asList(manager.getCameraIdList()));
+            publicIds.addAll(Arrays.asList(manager.getCameraIdList()));
         } catch (Exception e) {
             Log.w(TAG, "id list", e);
         }
-        // Many phones hide the ultra-wide / tele from the public list; probe the low ids too.
-        for (int i = 0; i < 8; i++) ids.add(String.valueOf(i));
+        // Many phones hide the ultra-wide / tele from the public list; probe low ids too.
+        LinkedHashSet<String> ids = new LinkedHashSet<>(publicIds);
+        for (int i = 0; i < 16; i++) ids.add(String.valueOf(i));
 
+        Map<String, CameraCharacteristics> chars = new LinkedHashMap<>();
         for (String id : ids) {
             try {
-                CameraCharacteristics c = manager.getCameraCharacteristics(id);
-                Integer facing = c.get(CameraCharacteristics.LENS_FACING);
-                if (facing == null || facing == CameraCharacteristics.LENS_FACING_EXTERNAL) continue;
-                StreamConfigurationMap m = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
-                if (m == null) continue;
-                CamInfo ci = new CamInfo();
-                ci.id = id;
-                ci.facing = facing;
-                float[] fl = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
-                SizeF ss = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
-                if (fl != null && fl.length > 0 && ss != null) {
-                    double diag = Math.hypot(ss.getWidth(), ss.getHeight());
-                    if (diag > 0) ci.focal35 = (float) (fl[0] * 43.27 / diag);
-                }
-                int[] caps = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES);
-                if (caps != null) {
-                    for (int cap : caps) {
-                        if (cap == CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_RAW) ci.raw = true;
-                        if (cap == CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR) ci.manual = true;
-                    }
-                }
-                if (ci.raw) {
-                    Size[] rs = m.getOutputSizes(ImageFormat.RAW_SENSOR);
-                    ci.raw = rs != null && rs.length > 0;
-                }
-                cams.add(ci);
+                chars.put(id, manager.getCameraCharacteristics(id));
             } catch (Exception ignored) {
                 // id does not exist on this phone
             }
         }
+        // Lenses that live inside a logical (multi-lens) camera, e.g. the 2x tele behind camera 0.
+        Map<String, String> physParent = new LinkedHashMap<>();
+        for (Map.Entry<String, CameraCharacteristics> e : new ArrayList<>(chars.entrySet())) {
+            if (!isLogical(e.getValue())) continue;
+            for (String p : e.getValue().getPhysicalCameraIds()) {
+                if (!physParent.containsKey(p)) physParent.put(p, e.getKey());
+                if (!chars.containsKey(p)) {
+                    try {
+                        chars.put(p, manager.getCameraCharacteristics(p));
+                    } catch (Exception ex) {
+                        diag.append("ID ").append(p).append(": physical lens of ").append(e.getKey())
+                                .append(", info blocked (").append(ex.getClass().getSimpleName()).append(")\n");
+                    }
+                }
+            }
+        }
 
-        float mainF = 0;
+        for (Map.Entry<String, CameraCharacteristics> e : chars.entrySet()) {
+            String id = e.getKey();
+            CameraCharacteristics c = e.getValue();
+            boolean physOnly = physParent.containsKey(id) && !publicIds.contains(id);
+            CamInfo ci = makeInfo(c, physOnly ? physParent.get(id) : id, physOnly ? id : null);
+            appendDiag(id, c, publicIds.contains(id), physParent.get(id), ci != null);
+            if (ci != null) cams.add(ci);
+        }
+
+        // 1x reference = the back lens with the biggest sensor (the main camera)
+        float mainF = 0, bestArea = -1;
         for (CamInfo ci : cams) {
-            if (ci.facing == CameraCharacteristics.LENS_FACING_BACK && "0".equals(ci.id)) mainF = ci.focal35;
+            if (ci.facing == CameraCharacteristics.LENS_FACING_BACK && !ci.logical && ci.sensorArea > bestArea) {
+                bestArea = ci.sensorArea;
+                mainF = ci.focal35;
+            }
         }
         if (mainF <= 0) {
             for (CamInfo ci : cams) {
@@ -353,33 +382,167 @@ public class MainActivity extends Activity {
             boolean ab = a.facing == CameraCharacteristics.LENS_FACING_BACK;
             boolean bb = b.facing == CameraCharacteristics.LENS_FACING_BACK;
             if (ab != bb) return ab ? -1 : 1;
+            if (a.logical != b.logical) return a.logical ? -1 : 1;
             return Float.compare(a.focal35, b.focal35);
         });
         for (CamInfo ci : cams) {
             if (ci.facing == CameraCharacteristics.LENS_FACING_FRONT) {
                 ci.label = "SELFIE";
+            } else if (ci.logical) {
+                ci.label = ci.zoom != null
+                        ? String.format(Locale.US, "AUTO %.1f–%.0fx", ci.zoom.getLower(), ci.zoom.getUpper())
+                        : "AUTO";
             } else if (mainF > 0 && ci.focal35 > 0) {
                 ci.label = String.format(Locale.US, "%.1fx · %dmm", ci.focal35 / mainF, Math.round(ci.focal35));
             } else {
-                ci.label = "CAM " + ci.id;
+                ci.label = "CAM " + (ci.physId != null ? ci.physId : ci.openId);
             }
         }
         // make duplicate labels unique
         for (int i = 0; i < cams.size(); i++) {
-            for (int j = 0; j < cams.size(); j++) {
-                if (i != j && cams.get(i).label.equals(cams.get(j).label)) {
-                    cams.get(j).label = cams.get(j).label + " #" + cams.get(j).id;
+            for (int j = i + 1; j < cams.size(); j++) {
+                if (cams.get(i).label.equals(cams.get(j).label)) {
+                    CamInfo d = cams.get(j);
+                    d.label = d.label + " #" + (d.physId != null ? d.physId : d.openId);
                 }
             }
         }
         camIdx = 0;
         for (int i = 0; i < cams.size(); i++) {
-            if ("0".equals(cams.get(i).id)) camIdx = i;
+            if ("0".equals(cams.get(i).openId) && cams.get(i).physId == null) camIdx = i;
+        }
+
+        diag.append("\nLens list in app:\n");
+        for (CamInfo ci : cams) {
+            diag.append("  ").append(ci.label).append("  → open ").append(ci.openId)
+                    .append(ci.physId != null ? " / physical " + ci.physId : "")
+                    .append(ci.raw ? "  RAW" : "").append('\n');
         }
     }
 
+    private CamInfo makeInfo(CameraCharacteristics c, String openId, String physId) {
+        Integer facing = c.get(CameraCharacteristics.LENS_FACING);
+        if (facing == null || facing == CameraCharacteristics.LENS_FACING_EXTERNAL) return null;
+        StreamConfigurationMap m = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+        if (m == null) return null;
+        CamInfo ci = new CamInfo();
+        ci.openId = openId;
+        ci.physId = physId;
+        ci.facing = facing;
+        ci.logical = physId == null && isLogical(c);
+        float[] fl = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+        SizeF ss = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
+        if (ss != null) ci.sensorArea = ss.getWidth() * ss.getHeight();
+        if (fl != null && fl.length > 0 && ss != null) {
+            double d = Math.hypot(ss.getWidth(), ss.getHeight());
+            if (d > 0) ci.focal35 = (float) (fl[0] * 43.27 / d);
+        }
+        int[] caps = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES);
+        if (caps != null) {
+            for (int cap : caps) {
+                if (cap == CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_RAW) ci.raw = true;
+                if (cap == CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR) ci.manual = true;
+            }
+        }
+        if (ci.raw) {
+            Size[] rs = m.getOutputSizes(ImageFormat.RAW_SENSOR);
+            ci.raw = rs != null && rs.length > 0;
+        }
+        if (ci.logical) ci.zoom = c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
+        return ci;
+    }
+
+    private void appendDiag(String id, CameraCharacteristics c, boolean isPublic, String parent, boolean usable) {
+        Integer facing = c.get(CameraCharacteristics.LENS_FACING);
+        String face = facing == null ? "?" : facing == CameraCharacteristics.LENS_FACING_BACK ? "BACK"
+                : facing == CameraCharacteristics.LENS_FACING_FRONT ? "FRONT" : "EXT";
+        diag.append("ID ").append(id).append(isPublic ? " [public] " : " [hidden] ").append(face);
+        float[] fl = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+        SizeF ss = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
+        if (fl != null) {
+            diag.append("  f=");
+            for (int i = 0; i < fl.length; i++) diag.append(i > 0 ? "/" : "").append(String.format(Locale.US, "%.2f", fl[i]));
+            diag.append("mm");
+            if (ss != null && fl.length > 0) {
+                diag.append(String.format(Locale.US, " (~%dmm eq)", Math.round(fl[0] * 43.27 / Math.hypot(ss.getWidth(), ss.getHeight()))));
+            }
+        }
+        if (ss != null) diag.append(String.format(Locale.US, "  sensor %.1fx%.1fmm", ss.getWidth(), ss.getHeight()));
+        Integer lvl = c.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL);
+        String[] lv = {"LIMITED", "FULL", "LEGACY", "LEVEL_3", "EXTERNAL"};
+        if (lvl != null && lvl >= 0 && lvl < lv.length) diag.append("  ").append(lv[lvl]);
+        int[] caps = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES);
+        if (contains(caps, CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_RAW)) diag.append("  RAW");
+        if (contains(caps, CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)) diag.append("  MANUAL");
+        if (isLogical(c)) {
+            diag.append("  LOGICAL(physical: ").append(String.join(",", c.getPhysicalCameraIds())).append(')');
+            Range<Float> z = c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
+            if (z != null) diag.append(String.format(Locale.US, "  zoom %.1f-%.1fx", z.getLower(), z.getUpper()));
+        }
+        if (parent != null) diag.append("  inside ID ").append(parent);
+        if (!usable) diag.append("  (skipped)");
+        diag.append('\n');
+    }
+
+    private void showCameraInfo() {
+        final String text = diag.toString();
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextIsSelectable(true);
+        tv.setTypeface(Typeface.MONOSPACE);
+        tv.setTextSize(11);
+        tv.setPadding(dp(18), dp(8), dp(18), dp(8));
+        ScrollView sv = new ScrollView(this);
+        sv.addView(tv);
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Camera info")
+                .setView(sv)
+                .setPositiveButton("Copy", (d, w) -> {
+                    ClipboardManager cm = getSystemService(ClipboardManager.class);
+                    if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("PijushCam camera info", text));
+                    Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show();
+                })
+                .setNegativeButton("Close", null)
+                .show();
+    }
+
+    private void showLensPicker() {
+        if (recording || cams.isEmpty()) return;
+        String[] labels = new String[cams.size()];
+        for (int i = 0; i < cams.size(); i++) {
+            CamInfo ci = cams.get(i);
+            labels[i] = ci.label + (ci.raw ? "   RAW" : "");
+        }
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Lens chuno")
+                .setSingleChoiceItems(labels, camIdx, (d, which) -> {
+                    d.dismiss();
+                    if (which == camIdx) return;
+                    camIdx = which;
+                    closeCamera();
+                    openCamera();
+                })
+                .setNeutralButton("Camera info", (d, w) -> showCameraInfo())
+                .show();
+    }
+
+    @SuppressWarnings("deprecation")
+    private static CaptureResult physResult(TotalCaptureResult r, String physId) {
+        if (r == null || physId == null) return null;
+        try {
+            if (Build.VERSION.SDK_INT >= 31) {
+                Map<String, TotalCaptureResult> m = r.getPhysicalCameraTotalResults();
+                if (m != null && m.get(physId) != null) return m.get(physId);
+            }
+            Map<String, CaptureResult> m2 = r.getPhysicalCameraResults();
+            if (m2 != null) return m2.get(physId);
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
     private void loadCaps() throws CameraAccessException {
-        ch = manager.getCameraCharacteristics(cur.id);
+        ch = manager.getCameraCharacteristics(cur.physId != null ? cur.physId : cur.openId);
         isoRange = ch.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
         expRange = ch.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE);
         Long mfd = ch.get(CameraCharacteristics.SENSOR_INFO_MAX_FRAME_DURATION);
@@ -420,6 +583,16 @@ public class MainActivity extends Activity {
         sensorOrient = nz(ch.get(CameraCharacteristics.SENSOR_ORIENTATION));
         activeArray = ch.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
         fpsRanges = ch.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
+        if (cur.physId != null) {
+            // Direct physical-lens stream: zoom ratio and metering regions belong to the logical camera.
+            zoomRange = null;
+            maxAfRegions = 0;
+            maxAeRegions = 0;
+            if (fpsRanges == null) {
+                CameraCharacteristics lc = manager.getCameraCharacteristics(cur.openId);
+                fpsRanges = lc.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
+            }
+        }
 
         if (isoRange != null) iso = isoRange.clamp(iso);
         if (expRange != null) expNs = expRange.clamp(expNs);
@@ -554,7 +727,7 @@ public class MainActivity extends Activity {
         opening = true;
         final int gen = ++openGen;
         try {
-            manager.openCamera(cur.id, getMainExecutor(), new CameraDevice.StateCallback() {
+            manager.openCamera(cur.openId, getMainExecutor(), new CameraDevice.StateCallback() {
                 @Override
                 public void onOpened(CameraDevice d) {
                     opening = false;
@@ -579,7 +752,8 @@ public class MainActivity extends Activity {
                     d.close();
                     if (device == d) device = null;
                     if (gen == openGen) {
-                        showStatus("Ye lens (" + cur.label + ") open nahi hua, error " + error + ". Dusra lens chuno.", 5000);
+                        showStatus("Ye lens (" + cur.label + ") open nahi hua, error " + error
+                                + ". Dusra lens chuno ya ⓘ INFO ka screenshot bhejo.", 6000);
                     }
                 }
             });
@@ -689,21 +863,7 @@ public class MainActivity extends Activity {
             if (previewSurface != null) previewSurface.release();
             previewSurface = new Surface(st);
 
-            List<OutputConfiguration> outs = new ArrayList<>();
-            repeatTargets.clear();
-            outs.add(new OutputConfiguration(previewSurface));
-            repeatTargets.add(previewSurface);
-            if (mode == MODE_PHOTO) {
-                if (jpegReader != null) outs.add(new OutputConfiguration(jpegReader.getSurface()));
-                if (rawReader != null) outs.add(new OutputConfiguration(rawReader.getSurface()));
-            }
-            if (mode == MODE_VIDEO && recording && recorder != null) {
-                Surface rs = recorder.getSurface();
-                outs.add(new OutputConfiguration(rs));
-                repeatTargets.add(rs);
-            }
-            SessionConfiguration sc = new SessionConfiguration(SessionConfiguration.SESSION_REGULAR, outs,
-                    getMainExecutor(), new CameraCaptureSession.StateCallback() {
+            CameraCaptureSession.StateCallback cb = new CameraCaptureSession.StateCallback() {
                 @Override
                 public void onConfigured(CameraCaptureSession s) {
                     if (gen != sessGen || device == null) {
@@ -730,7 +890,9 @@ public class MainActivity extends Activity {
                 @Override
                 public void onConfigureFailed(CameraCaptureSession s) {
                     if (gen == sessGen) {
-                        showStatus("Camera session fail (ye combination supported nahi)", 4000);
+                        showStatus(cur.physId != null
+                                ? "Ye lens seedha nahi khula. AUTO lens pe ZOOM 2.0x try karo."
+                                : "Camera session fail (ye combination supported nahi)", 5000);
                         if (recording) {
                             recording = false;
                             cleanupRecorder(true);
@@ -738,10 +900,66 @@ public class MainActivity extends Activity {
                         }
                     }
                 }
-            });
+            };
+
+            SessionConfiguration sc = buildSession(cb, true);
+            if (cur.physId != null) {
+                // Physical-lens streams are not guaranteed: ask the camera first, drop RAW if needed.
+                Boolean ok = sessionSupported(sc);
+                if (Boolean.FALSE.equals(ok) && rawReader != null) {
+                    rawReader.close();
+                    rawReader = null;
+                    cur.raw = false;
+                    sc = buildSession(cb, false);
+                    ok = sessionSupported(sc);
+                    if (!Boolean.FALSE.equals(ok)) showStatus("Is lens pe RAW nahi mila, JPG chalega", 3000);
+                    refreshChips();
+                }
+                if (Boolean.FALSE.equals(ok)) {
+                    showStatus("Ye lens seedha nahi khul raha. AUTO lens pe ZOOM 2.0x try karo.", 5000);
+                    if (recording) {
+                        recording = false;
+                        cleanupRecorder(true);
+                        refreshChips();
+                    }
+                    return;
+                }
+            }
             device.createCaptureSession(sc);
         } catch (Exception e) {
             showStatus("Session error: " + e.getMessage(), 4000);
+        }
+    }
+
+    private OutputConfiguration outConfig(Surface s) {
+        OutputConfiguration o = new OutputConfiguration(s);
+        if (cur != null && cur.physId != null) o.setPhysicalCameraId(cur.physId);
+        return o;
+    }
+
+    private SessionConfiguration buildSession(CameraCaptureSession.StateCallback cb, boolean withRaw) {
+        List<OutputConfiguration> outs = new ArrayList<>();
+        repeatTargets.clear();
+        outs.add(outConfig(previewSurface));
+        repeatTargets.add(previewSurface);
+        if (mode == MODE_PHOTO) {
+            if (jpegReader != null) outs.add(outConfig(jpegReader.getSurface()));
+            if (withRaw && rawReader != null) outs.add(outConfig(rawReader.getSurface()));
+        }
+        if (mode == MODE_VIDEO && recording && recorder != null) {
+            Surface rs = recorder.getSurface();
+            outs.add(outConfig(rs));
+            repeatTargets.add(rs);
+        }
+        return new SessionConfiguration(SessionConfiguration.SESSION_REGULAR, outs, getMainExecutor(), cb);
+    }
+
+    /** true / false, or null when the phone can't tell in advance. */
+    private Boolean sessionSupported(SessionConfiguration sc) {
+        try {
+            return device.isSessionConfigurationSupported(sc);
+        } catch (Exception e) {
+            return null;
         }
     }
 
@@ -761,7 +979,13 @@ public class MainActivity extends Activity {
 
     private final CameraCaptureSession.CaptureCallback previewCb = new CameraCaptureSession.CaptureCallback() {
         @Override
-        public void onCaptureCompleted(CameraCaptureSession s, CaptureRequest r, TotalCaptureResult res) {
+        public void onCaptureCompleted(CameraCaptureSession s, CaptureRequest r, TotalCaptureResult total) {
+            CamInfo c = cur;
+            CaptureResult res = total;
+            if (c != null && c.physId != null) {
+                CaptureResult p = physResult(total, c.physId);
+                if (p != null) res = p;
+            }
             Integer i = res.get(CaptureResult.SENSOR_SENSITIVITY);
             Long e = res.get(CaptureResult.SENSOR_EXPOSURE_TIME);
             Float fd = res.get(CaptureResult.LENS_FOCUS_DISTANCE);
@@ -937,7 +1161,8 @@ public class MainActivity extends Activity {
             s.wantJpeg = jpg;
             s.orient = o;
             s.chars = ch;
-            s.base = "PC_" + new SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(new Date());
+            s.physId = cur.physId;
+            s.base ="PC_" + new SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(new Date());
             pending = s;
             session.capture(b.build(), stillCb, bg);
             overlay.flash();
@@ -991,7 +1216,12 @@ public class MainActivity extends Activity {
     private void maybeWriteDng(Shot sh) {
         if (!sh.wantRaw || sh.rawDone || sh.raw == null || sh.result == null) return;
         Uri u = null;
-        try (DngCreator dng = new DngCreator(sh.chars, sh.result)) {
+        CaptureResult res = sh.result;
+        if (sh.physId != null) {
+            CaptureResult p = physResult(sh.result, sh.physId);
+            if (p != null) res = p;
+        }
+        try (DngCreator dng = new DngCreator(sh.chars, res)) {
             dng.setOrientation(exifOrientation(sh.orient));
             u = insertMedia(MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
                     sh.base + ".dng", "image/x-adobe-dng");
@@ -1275,13 +1505,6 @@ public class MainActivity extends Activity {
         refreshChips();
         refreshParamUi();
         startSession();
-    }
-
-    private void onLensNext() {
-        if (recording || cams.isEmpty()) return;
-        camIdx = (camIdx + 1) % cams.size();
-        closeCamera();
-        openCamera();
     }
 
     private void onParamChip(int p) {
@@ -1694,7 +1917,8 @@ public class MainActivity extends Activity {
             refreshChips();
             updateRepeating();
         });
-        for (TextView t : new TextView[]{fmtChip, resChip, fpsChip, brChip, profChip, eisChip, gridChip}) {
+        TextView infoChip = chip("ⓘ INFO", v -> showCameraInfo());
+        for (TextView t : new TextView[]{fmtChip, resChip, fpsChip, brChip, profChip, eisChip, gridChip, infoChip}) {
             topChips.addView(t, chipLp());
         }
         topScroll.addView(topChips);
@@ -1782,7 +2006,11 @@ public class MainActivity extends Activity {
         shutter = new ShutterView(this, dp(4));
         shutter.setOnClickListener(v -> onShutter());
         controls.addView(shutter, new FrameLayout.LayoutParams(dp(78), dp(78), Gravity.CENTER));
-        lensChip = chip("LENS", v -> onLensNext());
+        lensChip = chip("LENS", v -> showLensPicker());
+        lensChip.setOnLongClickListener(v -> {
+            showCameraInfo();
+            return true;
+        });
         lensChip.setTextSize(13);
         controls.addView(lensChip, new FrameLayout.LayoutParams(-2, -2, Gravity.END | Gravity.CENTER_VERTICAL));
         LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(-1, dp(104));
