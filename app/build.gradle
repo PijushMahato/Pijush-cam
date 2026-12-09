@@ -1,0 +1,36 @@
+plugins {
+    id 'com.android.application'
+}
+
+def runNo = (System.getenv('GITHUB_RUN_NUMBER') ?: '1') as Integer
+
+android {
+    namespace = 'com.buildwithpijush.cam'
+    compileSdk = 35
+
+    defaultConfig {
+        applicationId = 'com.buildwithpijush.cam'
+        minSdk = 30
+        targetSdk = 35
+        versionCode = runNo
+        versionName = "1.0.${runNo}"
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled = false
+            // No secret key is kept in this public repo; the build machine signs with its own key.
+            signingConfig = signingConfigs.debug
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    lint {
+        checkReleaseBuilds = false
+        abortOnError = false
+    }
+}

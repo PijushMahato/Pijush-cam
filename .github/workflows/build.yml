@@ -1,0 +1,63 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14.3'
+
+      - name: Build release APK
+        shell: bash
+        run: gradle assembleRelease --no-daemon --stacktrace 2>&1 | tee build.log
+
+      - name: Publish APK (release + 'apk' branch)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/release/app-release.apk PijushCam.apk
+          TAG="v1.0.${{ github.run_number }}"
+          gh release create "$TAG" PijushCam.apk --title "PijushCam $TAG" \
+            --notes "Phone pe PijushCam.apk download karke install karo." --latest
+          mkdir -p /tmp/apkbr && cp PijushCam.apk /tmp/apkbr/ && echo "$TAG" > /tmp/apkbr/VERSION
+          cd /tmp/apkbr
+          git init -q -b apk
+          git add .
+          git -c user.name=ci -c user.email=ci@users.noreply.github.com commit -qm "APK $TAG"
+          git push -f "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" apk
+
+      - name: Save build log (on failure)
+        if: failure()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/logbr
+          if [ -f build.log ]; then tail -c 80000 build.log > /tmp/logbr/build.log; else echo "no build.log" > /tmp/logbr/build.log; fi
+          echo "run ${{ github.run_number }}" > /tmp/logbr/RUN
+          cd /tmp/logbr
+          git init -q -b ci-log
+          git add .
+          git -c user.name=ci -c user.email=ci@users.noreply.github.com commit -qm "log ${{ github.run_number }}"
+          git push -f "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" ci-log
