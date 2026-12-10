@@ -138,7 +138,7 @@ public class MainActivity extends Activity implements GlEngine.Callback {
     private static final String[] CROP_NAMES = {"2.40:1", "1.85:1", "16:9"};
     private static final int[] HDR_FRAMES = {4, 6, 8, 10}, NIGHT_FRAMES = {6, 8, 10, 12, 15};
     private static final int FLICKER_50 = 0, FLICKER_60 = 1, FLICKER_AUTO = 2;
-    private static final String VERSION = "3.0";
+    private static final String VERSION = "3.1";
     private static final int PROF_STD = 0, PROF_NATURAL = 1, PROF_FLAT = 2;
     private static final String[] PROF_NAMES = {"STANDARD", "NATURAL", "FLAT LOG"};
     private static final int[] BITRATES_MBPS = {20, 50, 100, 150, 200};
@@ -366,7 +366,10 @@ public class MainActivity extends Activity implements GlEngine.Callback {
         if (recording) stopRecording();
         closeCamera();
         orientListener.disable();
-        if (sensors != null) sensors.unregisterListener(levelListener);
+        if (sensors != null) {
+            sensors.unregisterListener(levelListener);
+            sensors.unregisterListener(gyroListener);
+        }
         cancelCountdown();
         stopBg();
         savePrefs();
@@ -1920,11 +1923,21 @@ public class MainActivity extends Activity implements GlEngine.Callback {
             exp = expNs;
             is = iso;
         } else if (night) {
-            double prod = (double) lastExp * lastIso;
-            long maxE = Math.min(expRange.getUpper(), 66_000_000L); // ~1/15s per frame, handheld
+            // Motion metering (like Night Sight): the steadier the phone, the longer each frame
+            // may expose -> lower ISO -> far less noise. Blur budget ~2.5 px per frame.
+            double w = Math.max(0.0015, gyroRms);
+            double tMotion = 2.5 / (w * focalPx());
+            boolean tripod = gyroRms < 0.006;
+            long cap = tripod ? 500_000_000L : 125_000_000L;
+            long maxE = Math.min(Math.min(expRange.getUpper(), maxFrameDur),
+                    Math.max(40_000_000L, Math.min(cap, (long) (tMotion * 1e9))));
+            double prod = (double) lastExp * lastIso * 1.41; // +0.5 EV more light than the preview
             exp = (long) Math.min(maxE, Math.max(lastExp, prod / isoRange.getLower()));
             exp = Math.max(exp, expRange.getLower());
             is = isoRange.clamp((int) Math.round(prod / exp));
+            // keep the whole burst within ~4 s
+            int byTime = (int) Math.max(4, 4_000_000_000L / Math.max(1, exp));
+            if (n > byTime) n = byTime;
         } else {
             // -1.3 EV: protect the sky / highlights; exposure fusion lifts the shadows back
             double want = lastExp / 2.46;
@@ -1962,8 +1975,9 @@ public class MainActivity extends Activity implements GlEngine.Callback {
             job.grain = grain;
             job.vignette = vignette;
             // tuned on real CMF Phone 2 Pro shots against the phone's own JPEG
-            job.denoise = Math.min(1f, (night ? 0.45f : 0.12f) + photoDenoise * 0.5f);
-            job.sharpen = Math.max(-1f, Math.min(1f, (night ? 0.35f : 0.5f) + photoSharpen));
+            // most noise is already gone in the RAW denoise; the GPU only polishes
+            job.denoise = Math.min(1f, (night ? 0.12f : 0.05f) + photoDenoise * 0.5f);
+            job.sharpen = Math.max(-1f, Math.min(1f, (night ? 0.25f : 0.45f) + photoSharpen));
             job.base = "PC_" + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date())
                     + (night ? "_NIGHT" : "_HDR");
             burst = job;
@@ -1971,7 +1985,8 @@ public class MainActivity extends Activity implements GlEngine.Callback {
             session.captureBurst(reqs, burstCb, bg);
             overlay.flash();
             float secs = n * Math.max(exp, 33_333_333L) / 1e9f;
-            showStatus(String.format(Locale.US, "%s: phone hilao mat… (%.1fs)", night ? "NIGHT" : "HDR+", secs), 2500);
+            showStatus(String.format(Locale.US, "%s: phone hilao mat… %d × %s, ISO %d (%.1fs)",
+                    night ? "NIGHT" : "HDR+", n, fmtShutter(exp), is, secs), Math.max(2500, (long) (secs * 1000) + 800));
             // safety net if a frame never arrives
             main.postDelayed(() -> {
                 if (burst == job && !job.finished) mergeExec.execute(() -> finishBurst(job));
@@ -2098,6 +2113,9 @@ public class MainActivity extends Activity implements GlEngine.Callback {
             showStatus((job.night ? "NIGHT" : "HDR+") + ": photo bana raha hoon…", 6000);
             final int w = job.merger.width(), h = job.merger.height(), frames = job.merger.frames();
             short[] merged = job.merger.result();
+            final float effFrames = job.merger.effectiveFrames();
+            final float nS = job.merger.noiseS(), nO = job.merger.noiseO();
+            CrashLog.note((job.night ? "NIGHT " : "HDR ") + job.merger.noiseInfo() + " eff frames " + effFrames);
             job.merger.release();
             job.merger = null;
             CaptureResult meta = metaFor(job);
@@ -2121,7 +2139,18 @@ public class MainActivity extends Activity implements GlEngine.Callback {
                 }
             }
 
-            // 2) our own development -> JPG
+            // 2) noise-aware RAW denoise (before any brightening), then our own development -> JPG
+            showStatus((job.night ? "NIGHT" : "HDR+") + ": noise saaf kar raha hoon…", 6000);
+            RawDenoise.Params dp = new RawDenoise.Params();
+            dp.black = job.black;
+            dp.white = job.white;
+            int[][] layouts = {{0, 1, 1, 2}, {1, 0, 2, 1}, {1, 2, 0, 1}, {2, 1, 1, 0}};
+            dp.col = layouts[Math.max(0, Math.min(3, job.cfa))];
+            dp.noiseS = nS / effFrames;
+            dp.noiseO = nO / effFrames;
+            dp.luma = job.night ? 0.85f : 0.55f;
+            dp.chroma = job.night ? 1f : 0.8f;
+            merged = RawDenoise.run(merged, w, h, dp);
             RawPipeline.Params p = new RawPipeline.Params();
             p.width = w;
             p.height = h;
@@ -2151,13 +2180,16 @@ public class MainActivity extends Activity implements GlEngine.Callback {
                     p.shadingCols = cols;
                 }
             }
-            p.key = job.night ? 0.24f : 0.26f;
+            p.key = job.night ? 0.21f : 0.26f;
             p.maxGain = job.night ? 32f : 16f;
             p.localTone = job.night ? 0.65f : 0.55f;
-            // HDR+-style exposure fusion: develop at several virtual exposures, keep the best-exposed parts
+            // HDR+-style exposure fusion: develop at several virtual exposures, keep the best-exposed parts.
+            // Night: lift shadows less (a night sky should stay dark, and lifting it shows noise)
             p.fusion = true;
-            p.fusionEvs = job.night ? new float[]{0f, 1.2f, 2.4f} : new float[]{0f, 1.5f, 3f};
-            p.contrast = job.night ? 1.05f : 1.1f;
+            p.fusionEvs = job.night ? new float[]{0f, 1.0f, 2.0f} : new float[]{0f, 1.5f, 3f};
+            p.maxLiftEv = job.night ? 2f : 3.5f;
+            p.blackPointWeight = job.night ? 0.9f : 0.5f;
+            p.contrast = job.night ? 1.08f : 1.1f;
             p.lut = null; // the look is applied on the GPU below, together with denoise + sharpen
             final Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
             RawPipeline.render(merged, p, (y, argb, rows) -> bmp.setPixels(argb, 0, w, 0, y, w, rows));
@@ -3062,9 +3094,51 @@ public class MainActivity extends Activity implements GlEngine.Callback {
         }
     };
 
+    // ---------------------------------------------------------------- gyro (motion metering for NIGHT)
+    private volatile float gyroRms = 0.02f;
+    private long gyroLastNs;
+    private float gyroVar = 4e-4f;
+
+    private final SensorEventListener gyroListener = new SensorEventListener() {
+        @Override
+        public void onSensorChanged(SensorEvent e) {
+            float w2 = e.values[0] * e.values[0] + e.values[1] * e.values[1] + e.values[2] * e.values[2];
+            long t = e.timestamp;
+            float dt = gyroLastNs == 0 ? 0.02f : Math.min(0.2f, (t - gyroLastNs) / 1e9f);
+            gyroLastNs = t;
+            float a = 1f - (float) Math.exp(-dt / 0.35f); // ~0.35 s memory
+            gyroVar += (w2 - gyroVar) * a;
+            gyroRms = (float) Math.sqrt(gyroVar);
+        }
+
+        @Override
+        public void onAccuracyChanged(Sensor s, int a) {
+        }
+    };
+
+    /** Focal length of the RAW image in pixels (for motion blur estimates). */
+    private double focalPx() {
+        try {
+            float[] fl = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+            android.util.SizeF phys = ch.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
+            Size pix = ch.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE);
+            if (fl != null && fl.length > 0 && phys != null && pix != null && phys.getWidth() > 0) {
+                return fl[0] / phys.getWidth() * pix.getWidth();
+            }
+        } catch (Exception ignored) {
+        }
+        return 3000;
+    }
+
     private void registerLevel() {
         if (sensors == null) return;
         sensors.unregisterListener(levelListener);
+        sensors.unregisterListener(gyroListener);
+        Sensor gy = sensors.getDefaultSensor(Sensor.TYPE_GYROSCOPE);
+        if (gy != null) {
+            gyroLastNs = 0;
+            sensors.registerListener(gyroListener, gy, SensorManager.SENSOR_DELAY_GAME);
+        }
         if (!levelOn) return;
         Sensor g = sensors.getDefaultSensor(Sensor.TYPE_GRAVITY);
         if (g == null) g = sensors.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);

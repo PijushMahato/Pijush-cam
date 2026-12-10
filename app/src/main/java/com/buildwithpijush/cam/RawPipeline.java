@@ -38,6 +38,8 @@ public final class RawPipeline {
         public float[] fusionEvs = {0f, 1.5f, 3f};
         /** Global S-curve after fusion (1 = none). */
         public float contrast = 1.1f;
+        /** Most a dark area may be lifted by the local tone mapping, in EV. */
+        public float maxLiftEv = 4f;
     }
 
     public interface RowSink {
@@ -212,7 +214,7 @@ public final class RawPipeline {
     private static float renderFusion(float[] f, int W, int H, int[] col, float[] qy, int qw, int qh,
                                       Params p, RowSink sink) {
         final float[] m = p.ccm;
-        final ToneFusion tf = ToneFusion.build(qy, qw, qh, p.key, p.maxGain, p.exposureEv, p.fusionEvs);
+        final ToneFusion tf = ToneFusion.build(qy, qw, qh, p.key, p.maxGain, p.exposureEv, p.fusionEvs, p.maxLiftEv);
         final float g0 = tf.g0;
         final float bp = Math.min(0.07f, tf.darkFloor) * Math.max(0f, p.blackPointWeight);
         final float bpScale = 1f / (1f - bp);

@@ -19,7 +19,9 @@ public final class BurstMerger {
     private final int w, h, qw, qh, cw, ch;
     private final float[] black = new float[4];
     private final float range;
-    private final float noiseS, noiseO;
+    private float noiseS, noiseO;
+    private final float halS, halO;
+    private float measS = -1f, measO = -1f;
 
     private short[] ref;
     private float[] refQ, refC;
@@ -44,6 +46,8 @@ public final class BurstMerger {
         this.range = Math.max(1f, white - b);
         this.noiseS = noiseS > 0 ? noiseS : 4e-4f;
         this.noiseO = noiseO > 0 ? noiseO : 2e-6f;
+        this.halS = this.noiseS;
+        this.halO = this.noiseO;
         win = new float[FT];
         for (int i = 0; i < FT; i++) win[i] = (float) (0.5 - 0.5 * Math.cos(2 * Math.PI * (i + 0.5) / FT));
     }
@@ -77,6 +81,7 @@ public final class BurstMerger {
             });
             refStride = rawWidth;
             frames = 1;
+            calibrateNoise();
             return;
         }
         float[] altQ = quadLuma(raw, rawWidth);
@@ -100,6 +105,123 @@ public final class BurstMerger {
     }
 
     private int refStride;
+
+    /**
+     * Phone noise profiles (SENSOR_NOISE_PROFILE) are often too optimistic. If the real noise is
+     * higher, the merge thinks plain noise is motion and throws good frames away. So the noise is
+     * also measured on the reference frame itself and the larger of the two is used.
+     */
+    private void calibrateNoise() {
+        float[] est = estimateQuadNoise(refQ, qw, qh);
+        if (est == null) return;
+        measS = est[0] * 4f; // quad mean has 1/4 of the per-pixel variance
+        measO = est[1] * 4f;
+        float m = 0.02f;
+        if (measS * m + measO > noiseS * m + noiseO) {
+            noiseS = Math.max(noiseS, measS);
+            noiseO = Math.max(noiseO, measO);
+        }
+    }
+
+    /** Per-pixel noise model in use: variance = S * x + O (x = normalised 0..1 signal). */
+    public float noiseS() {
+        return noiseS;
+    }
+
+    public float noiseO() {
+        return noiseO;
+    }
+
+    public String noiseInfo() {
+        return String.format(java.util.Locale.US, "hal S=%.2e O=%.2e  measured S=%.2e O=%.2e", halS, halO, measS, measO);
+    }
+
+    /**
+     * Typical number of frames that really got averaged (median of the merge weights), used to
+     * know how much noise is left for the spatial denoiser.
+     */
+    public float effectiveFrames() {
+        if (wsum == null) return 1f;
+        int n = 0;
+        float[] smp = new float[4096];
+        int step = Math.max(1, wsum.length / smp.length);
+        for (int i = 0; i < wsum.length && n < smp.length; i += step) smp[n++] = wsum[i];
+        java.util.Arrays.sort(smp, 0, n);
+        return Math.max(1f, n > 0 ? smp[n / 2] : 1f);
+    }
+
+    /**
+     * Noise of a plane from its flat parts: second differences (cancel gradients) in 8x8 blocks,
+     * the quietest blocks per brightness level, then a straight-line fit var = a * level + b.
+     * @return {a, b} or null
+     */
+    static float[] estimateQuadNoise(float[] q, int qw, int qh) {
+        final int B = 8, NB = 16;
+        int bw = (qw - 2) / B, bh = (qh - 2) / B;
+        if (bw < 4 || bh < 4) return null;
+        float[] bm = new float[bw * bh], bv = new float[bw * bh];
+        IntStream.range(0, bh).parallel().forEach(by -> {
+            for (int bx = 0; bx < bw; bx++) {
+                double sm = 0, sv = 0;
+                int n = 0;
+                for (int y = by * B + 1; y < by * B + 1 + B; y++) {
+                    int r = y * qw;
+                    for (int x = bx * B + 1; x < bx * B + 1 + B; x++) {
+                        float c = q[r + x];
+                        float dh = q[r + x - 1] - 2 * c + q[r + x + 1];
+                        float dv = q[r + x - qw] - 2 * c + q[r + x + qw];
+                        sm += c;
+                        sv += dh * dh + dv * dv;
+                        n++;
+                    }
+                }
+                bm[by * bw + bx] = (float) (sm / n);
+                bv[by * bw + bx] = (float) (sv / (2.0 * n) / 6.0); // var of a 2nd difference = 6 var
+            }
+        });
+        // bins on a sqrt scale of the level
+        java.util.List<java.util.List<float[]>> bins = new java.util.ArrayList<>();
+        for (int i = 0; i < NB; i++) bins.add(new java.util.ArrayList<>());
+        for (int i = 0; i < bm.length; i++) {
+            float m = bm[i];
+            if (m <= 0.0005f || m > 0.85f) continue;
+            int b = Math.min(NB - 1, (int) (Math.sqrt(m / 0.85f) * NB));
+            bins.get(b).add(new float[]{m, bv[i]});
+        }
+        double sw = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
+        int used = 0;
+        for (java.util.List<float[]> l : bins) {
+            if (l.size() < 24) continue;
+            l.sort((u, v) -> Float.compare(u[1], v[1]));
+            int k = Math.max(1, l.size() / 5);          // quietest 20%: flat areas
+            float[] pk = l.get(k);
+            double mean = 0;
+            for (int i = 0; i < k; i++) mean += l.get(i)[0];
+            mean /= k;
+            double var = pk[1] / 0.85;                  // 20th percentile sits a bit under the true variance
+            double wgt = Math.sqrt(l.size());
+            sw += wgt;
+            sx += wgt * mean;
+            sy += wgt * var;
+            sxx += wgt * mean * mean;
+            sxy += wgt * mean * var;
+            used++;
+        }
+        if (used < 2) return null;
+        double den = sw * sxx - sx * sx;
+        double a = den > 1e-12 ? (sw * sxy - sx * sy) / den : 0;
+        double b = (sy - a * sx) / sw;
+        if (a < 0) {
+            a = 0;
+            b = sy / sw;
+        }
+        if (b < 0) {
+            b = 0;
+            a = sxx > 0 ? sxy / sxx : 0;
+        }
+        if (a <= 0 && b <= 0) return null;
+        return new float[]{(float) a, (float) Math.max(b, 1e-9)};
+    }
 
     /** Merged RAW16 frame (width() x height()). */
     public short[] result() {

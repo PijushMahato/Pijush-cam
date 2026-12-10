@@ -42,6 +42,11 @@ public final class ToneFusion {
      * @param exposureEv user exposure compensation
      */
     public static ToneFusion build(float[] qy, int qw, int qh, float key, float maxGain, float exposureEv, float[] evs) {
+        return build(qy, qw, qh, key, maxGain, exposureEv, evs, 4f);
+    }
+
+    /** @param maxLiftEv the most any area may be brightened above the base exposure (night: keep the sky dark) */
+    public static ToneFusion build(float[] qy, int qw, int qh, float key, float maxGain, float exposureEv, float[] evs, float maxLiftEv) {
         final int factor = Math.max(1, (int) Math.ceil(qw / 1024f));
         final int fw = Math.max(2, qw / factor), fh = Math.max(2, qh / factor);
         final float[] L = new float[fw * fh];
@@ -99,7 +104,7 @@ public final class ToneFusion {
 
         final float[] logL = new float[fw * fh];
         final float[] logG = new float[fw * fh];
-        final float lo = (float) Math.log(0.25), hi = (float) Math.log(16);
+        final float lo = (float) Math.log(0.25), hi = (float) (Math.log(2) * Math.max(0.5f, maxLiftEv));
         float[] fl = new float[(fw * fh + 6) / 7];
         int c = 0;
         for (int i = 0; i < fw * fh; i++) {

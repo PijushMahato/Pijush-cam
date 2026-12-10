@@ -116,7 +116,11 @@ final class GradeRenderer {
             "    vec2 ch = mix(yc.yz, cc / wC, clamp(uDenoise * 2.0, 0.0, 1.0));\n" +
             "    float blur = yB / wB;\n" +
             "    if (uSharpen > 0.0) {\n" +
-            "      y += clamp((y - blur) * uSharpen * 1.6, -0.09, 0.09);\n" +
+            "      // coring: detail smaller than the leftover noise is not sharpened\n" +
+            "      float dt = y - blur;\n" +
+            "      float core = 0.006 + 0.03 * uDenoise;\n" +
+            "      dt = sign(dt) * max(abs(dt) - core, 0.0);\n" +
+            "      y += clamp(dt * uSharpen * 1.6, -0.09, 0.09);\n" +
             "    } else if (uSharpen < 0.0) {\n" +
             "      y = mix(y, blur, -uSharpen);\n" +
             "    }\n" +
