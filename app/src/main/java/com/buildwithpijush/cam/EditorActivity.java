@@ -218,6 +218,8 @@ public class EditorActivity extends Activity implements EditGl.Listener {
     // ======================================================================== loading
     private void load(Uri u) {
         final int gen = loadGen.incrementAndGet();
+        geomGen.incrementAndGet();
+        bakeGen.incrementAndGet();
         releasePlayer();
         source = u;
         dev = new Develop();
@@ -751,7 +753,15 @@ public class EditorActivity extends Activity implements EditGl.Listener {
     }
 
     private void toast(String s) {
-        Toast.makeText(this, s, Toast.LENGTH_LONG).show();
+        Toast.makeText(getApplicationContext(), s, Toast.LENGTH_LONG).show();
+    }
+
+    /** Dialog dismiss that cannot crash after the screen was closed. */
+    private void safeDismiss(AlertDialog d) {
+        try {
+            if (d != null && d.isShowing() && !isDestroyed()) d.dismiss();
+        } catch (Exception ignored) {
+        }
     }
 
     private TextView chip(String text, View.OnClickListener l) {
@@ -1931,8 +1941,8 @@ public class EditorActivity extends Activity implements EditGl.Listener {
                 final Uri fin = out;
                 final String n2 = note;
                 main.post(() -> {
-                    dlg.dismiss();
-                    if (isFinishing()) return;
+                    safeDismiss(dlg);
+                    if (isFinishing() || isDestroyed()) return;
                     new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                             .setTitle("✓ Save ho gaya")
                             .setMessage("Gallery → " + FOLDER + (n2 != null ? "\n\n" + n2 : ""))
@@ -1951,7 +1961,7 @@ public class EditorActivity extends Activity implements EditGl.Listener {
                 }
                 final String msg = e instanceof InterruptedException ? "Export cancel hua" : "Export fail: " + e.getMessage();
                 main.post(() -> {
-                    dlg.dismiss();
+                    safeDismiss(dlg);
                     toast(msg);
                 });
             }

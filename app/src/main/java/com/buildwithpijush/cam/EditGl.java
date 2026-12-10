@@ -12,6 +12,8 @@ import android.view.Surface;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Live editor preview on its own GL thread: a photo texture or video frames (MediaPlayer ->
@@ -92,13 +94,16 @@ final class EditGl implements SurfaceTexture.OnFrameAvailableListener {
     // ---------------------------------------------------------------- surface
     void attach(SurfaceTexture surface, int w, int h2) {
         h.post(() -> {
+            if (egl == null) return;
             try {
                 if (win != null) egl.destroy(win);
+                win = null;
                 win = egl.window(surface);
                 winW = w;
                 winH = h2;
                 render();
             } catch (Exception e) {
+                win = null;
                 CrashLog.note("edit gl attach", e);
             }
         });
@@ -112,14 +117,29 @@ final class EditGl implements SurfaceTexture.OnFrameAvailableListener {
         });
     }
 
+    /**
+     * The preview surface is going away (onSurfaceTextureDestroyed). Waits briefly until the GL
+     * thread has let go of it. Safe after release(): the thread may already be gone.
+     */
     void detach() {
-        h.post(() -> {
-            if (win != null) {
-                egl.destroy(win);
+        final CountDownLatch done = new CountDownLatch(1);
+        boolean posted = h.post(() -> {
+            try {
+                if (win != null && egl != null) egl.destroy(win);
+                if (egl != null && pbuf != null) egl.makeCurrent(pbuf);
+            } catch (Exception e) {
+                CrashLog.note("edit gl detach", e);
+            } finally {
                 win = null;
+                done.countDown();
             }
-            if (egl != null) egl.makeCurrent(pbuf);
         });
+        if (!posted) return;
+        try {
+            done.await(500, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     // ---------------------------------------------------------------- content
@@ -140,7 +160,7 @@ final class EditGl implements SurfaceTexture.OnFrameAvailableListener {
         this.codedH = codedH;
         this.metaRot = metaRot;
         h.post(() -> {
-            if (egl == null) return;
+            if (egl == null || pbuf == null) return;
             firstFrameSeen = false;
             frameReady = false;
             detectedRot = -1;
@@ -251,7 +271,13 @@ final class EditGl implements SurfaceTexture.OnFrameAvailableListener {
                 }
             } catch (Exception ignored) {
             }
+            // anything still queued after this (detach, renders, frames) sees nulls and does nothing
             egl = null;
+            win = null;
+            pbuf = null;
+            st = null;
+            videoSurface = null;
+            ren2d = renExt = null;
             thread.quitSafely();
         });
     }
@@ -324,7 +350,7 @@ final class EditGl implements SurfaceTexture.OnFrameAvailableListener {
     }
 
     private void render() {
-        if (egl == null || win == null) return;
+        if (egl == null || win == null || ren2d == null || renExt == null) return;
         try {
             egl.makeCurrent(win);
             uploadPending();

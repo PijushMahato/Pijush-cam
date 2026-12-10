@@ -138,7 +138,7 @@ public class MainActivity extends Activity implements GlEngine.Callback {
     private static final String[] CROP_NAMES = {"2.40:1", "1.85:1", "16:9"};
     private static final int[] HDR_FRAMES = {4, 6, 8, 10}, NIGHT_FRAMES = {6, 8, 10, 12, 15};
     private static final int FLICKER_50 = 0, FLICKER_60 = 1, FLICKER_AUTO = 2;
-    private static final String VERSION = "4.0";
+    private static final String VERSION = "4.0.1";
     private static final int PROF_STD = 0, PROF_NATURAL = 1, PROF_FLAT = 2;
     private static final String[] PROF_NAMES = {"STANDARD", "NATURAL", "FLAT LOG"};
     private static final int[] BITRATES_MBPS = {20, 50, 100, 150, 200};
