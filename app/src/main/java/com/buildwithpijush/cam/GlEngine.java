@@ -5,7 +5,6 @@ import android.opengl.EGLSurface;
 import android.opengl.GLES20;
 import android.os.Handler;
 import android.os.HandlerThread;
-import android.os.SystemClock;
 import android.util.Log;
 import android.view.Surface;
 
@@ -16,8 +15,9 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * Camera -> GPU -> (screen + video encoder).
- * Every camera frame lands in our own texture; we draw it to the preview with the grade, and to the
- * encoder either graded ("bake") or clean. Also measures scene brightness for the 180-degree shutter.
+ * Every camera frame lands in our texture; it is drawn to the preview with the grade, and to the
+ * encoder either graded ("look in video") or clean. Denoise + sharpen/soften apply to both.
+ * Also measures scene brightness for the 180-degree shutter auto-ISO.
  */
 final class GlEngine {
 
@@ -47,11 +47,12 @@ final class GlEngine {
     private ByteBuffer meterBuf;
     private long frames;
     private boolean released;
+    private long encBaseCam = Long.MIN_VALUE, encBaseMono, lastEncTs;
 
     // settings (written from UI thread, read on GL thread)
     private volatile int bufW = 1920, bufH = 1080;
     private volatile boolean lutPreview = true, bake = false;
-    private volatile float grain = 0f, soften = 0f, vignette = 0f;
+    private volatile float grain = 0f, vignette = 0f, sharpen = 0f, denoise = 0f;
     private volatile boolean meter = false;
     private volatile float bars = 0f;
     private volatile Grade.Lut pendingLut;
@@ -70,7 +71,7 @@ final class GlEngine {
             egl = new EglCore();
             previewSurf = egl.window(previewTarget);
             egl.makeCurrent(previewSurf);
-            ren = new GradeRenderer(true);
+            ren = new GradeRenderer(true, 1);
             oesTex = GradeRenderer.createExternalTexture();
             camTex = new SurfaceTexture(oesTex);
             camTex.setDefaultBufferSize(bufW, bufH);
@@ -88,8 +89,7 @@ final class GlEngine {
         GLES20.glGenTextures(1, t, 0);
         meterTex = t[0];
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, meterTex);
-        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
-        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+        GradeRenderer.texParams(GLES20.GL_TEXTURE_2D, GLES20.GL_LINEAR);
         GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, METER_W, METER_H, 0,
                 GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null);
         GLES20.glGenFramebuffers(1, t, 0);
@@ -115,12 +115,18 @@ final class GlEngine {
         lutDirty = true;
     }
 
-    void setOptions(boolean lutOnPreview, boolean bakeIntoVideo, float grain, float soften, float vignette) {
+    /**
+     * @param sharpen -1..1 (negative = soften, the anti-"phone sharpening" look)
+     * @param denoise 0..1 live denoise
+     */
+    void setOptions(boolean lutOnPreview, boolean bakeIntoVideo, float grain, float vignette,
+                    float sharpen, float denoise) {
         this.lutPreview = lutOnPreview;
         this.bake = bakeIntoVideo;
         this.grain = grain;
-        this.soften = soften;
         this.vignette = vignette;
+        this.sharpen = sharpen;
+        this.denoise = denoise;
     }
 
     void setMetering(boolean on) {
@@ -136,12 +142,17 @@ final class GlEngine {
     boolean setEncoder(Surface surface) {
         final boolean[] ok = {true};
         runSync(() -> {
+            if (egl == null) {
+                ok[0] = false;
+                return;
+            }
             if (encSurf != null) {
                 egl.destroy(encSurf);
                 encSurf = null;
                 egl.makeCurrent(previewSurf);
             }
             if (surface != null) {
+                encBaseCam = Long.MIN_VALUE;
                 lastEncTs = 0;
                 try {
                     encSurf = egl.window(surface);
@@ -172,6 +183,7 @@ final class GlEngine {
             camTex = null;
             encSurf = null;
             previewSurf = null;
+            egl = null;
         });
         thread.quitSafely();
     }
@@ -213,31 +225,34 @@ final class GlEngine {
                 ren.setLut(pendingLut);
             }
             float t = (frames % 1000) / 10f;
-            float tx = 1f / Math.max(1, bufW), ty = 1f / Math.max(1, bufH);
 
-            // 1) preview
+            // 1) preview (what you see = what the graded recording looks like)
+            pp.clearFx();
             pp.lut = lutPreview;
             pp.grain = grain;
-            pp.soften = soften;
             pp.vignette = vignette;
+            pp.sharpen = sharpen;
+            pp.denoise = denoise;
             pp.time = t;
-            pp.texelX = tx;
-            pp.texelY = ty;
-            pp.bars = 0f;
+            pp.texelX = 1f / Math.max(1, bufW);
+            pp.texelY = 1f / Math.max(1, bufH);
             ren.draw(oesTex, mtx, egl.width(previewSurf), egl.height(previewSurf), pp);
             egl.swap(previewSurf);
 
-            // 2) brightness meter for the auto-ISO (clean image, no grade)
+            // 2) brightness meter for auto-ISO (clean image)
             if (meter && frames % 6 == 0) measure();
 
-            // 3) encoder: native sensor orientation, MediaRecorder adds the rotation flag
+            // 3) encoder: stored (sensor) orientation; the muxer carries the rotation flag
             if (encSurf != null) {
                 egl.makeCurrent(encSurf);
+                pp.clearFx();
                 pp.lut = bake;
                 pp.grain = bake ? grain : 0f;
                 pp.vignette = bake ? vignette : 0f;
-                pp.soften = soften;
-                pp.bars = bars;
+                pp.bars = bake ? bars : 0f;
+                pp.sharpen = sharpen;
+                pp.denoise = denoise;
+                pp.time = t;
                 ren.draw(oesTex, GradeRenderer.FLIP_Y, bufW, bufH, pp);
                 egl.presentationTime(encSurf, encoderTime(ts));
                 egl.swap(encSurf);
@@ -248,21 +263,27 @@ final class GlEngine {
         }
     }
 
-    private long lastEncTs = 0;
-
     /**
-     * Camera frames are often stamped with the "since boot, including sleep" clock, but the
-     * recorder's audio uses the "since boot, without sleep" clock. Without this the two tracks are
-     * hours apart and the video shows one frozen frame with a huge length.
+     * Video timestamps on the System.nanoTime() clock (same as the audio), keeping the camera's own
+     * frame spacing. Works whatever clock the camera stamps frames with.
      */
     private long encoderTime(long camTs) {
         long now = System.nanoTime();
-        long boot = SystemClock.elapsedRealtimeNanos();
-        long t = camTs;
-        if (Math.abs(t - now) > 500_000_000L && Math.abs(t - boot) < 2_000_000_000L) {
-            t = camTs - (boot - now);
+        long t;
+        if (camTs <= 0) {
+            t = now;
+        } else {
+            if (encBaseCam == Long.MIN_VALUE) {
+                encBaseCam = camTs;
+                encBaseMono = now;
+            }
+            t = encBaseMono + (camTs - encBaseCam);
+            if (Math.abs(t - now) > 1_000_000_000L) { // clock jump: re-anchor
+                encBaseCam = camTs;
+                encBaseMono = now;
+                t = now;
+            }
         }
-        if (t <= 0 || Math.abs(t - now) > 2_000_000_000L) t = now;
         if (t <= lastEncTs) t = lastEncTs + 1_000;
         lastEncTs = t;
         return t;
@@ -270,17 +291,12 @@ final class GlEngine {
 
     private void measure() {
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, meterFbo);
-        pp.lut = false;
-        pp.grain = 0f;
-        pp.soften = 0f;
-        pp.vignette = 0f;
-        pp.bars = 0f;
+        pp.clearFx();
         ren.draw(oesTex, GradeRenderer.FLIP_Y, METER_W, METER_H, pp);
         meterBuf.position(0);
         GLES20.glReadPixels(0, 0, METER_W, METER_H, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, meterBuf);
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
-        double s = 0;
-        // centre-weighted average luma
+        double s = 0, norm = 0;
         for (int y = 0; y < METER_H; y++) {
             for (int x = 0; x < METER_W; x++) {
                 int i = (y * METER_W + x) * 4;
@@ -288,13 +304,7 @@ final class GlEngine {
                 float dx = (x - METER_W / 2f) / METER_W, dy = (y - METER_H / 2f) / METER_H;
                 float wgt = 1.5f - (dx * dx + dy * dy) * 2f;
                 s += (0.2126 * r + 0.7152 * g + 0.0722 * b) * wgt;
-            }
-        }
-        double norm = 0;
-        for (int y = 0; y < METER_H; y++) {
-            for (int x = 0; x < METER_W; x++) {
-                float dx = (x - METER_W / 2f) / METER_W, dy = (y - METER_H / 2f) / METER_H;
-                norm += 1.5f - (dx * dx + dy * dy) * 2f;
+                norm += wgt;
             }
         }
         cb.onLuma((float) (s / norm));

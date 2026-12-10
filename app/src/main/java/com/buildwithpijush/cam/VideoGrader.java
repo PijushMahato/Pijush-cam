@@ -11,6 +11,7 @@ import android.media.MediaMetadataRetriever;
 import android.media.MediaMuxer;
 import android.net.Uri;
 import android.opengl.EGLSurface;
+import android.opengl.GLES20;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.util.Log;
@@ -35,13 +36,14 @@ final class VideoGrader {
     private static final long TIMEOUT_US = 10_000;
 
     static void run(Context ctx, Uri in, FileDescriptor out, Grade.Lut lut, float grain, float vignette,
-                    Progress progress) throws Exception {
+                    float denoise, float sharpen, Progress progress) throws Exception {
         MediaExtractor vx = new MediaExtractor();
         MediaCodec dec = null, enc = null;
         MediaMuxer mux = null;
         EglCore egl = null;
         EGLSurface es = null;
-        GradeRenderer ren = null;
+        GradeRenderer ren = null, ren2 = null;
+        int fbo = 0, midTex = 0;
         SurfaceTexture st = null;
         Surface decOut = null, encIn = null;
         HandlerThread ht = new HandlerThread("vg-frames");
@@ -103,9 +105,28 @@ final class VideoGrader {
             egl = new EglCore();
             es = egl.window(encIn);
             egl.makeCurrent(es);
-            ren = new GradeRenderer(true);
+            ren = new GradeRenderer(true, 2);
             ren.setLut(lut);
             int tex = GradeRenderer.createExternalTexture();
+            // strong denoise = two passes: fine pass into a texture, then a wider pass + look
+            final boolean twoPass = denoise > 0.45f;
+            if (twoPass) {
+                ren2 = new GradeRenderer(false, 2);
+                ren2.setLut(lut);
+                int[] ids = new int[1];
+                GLES20.glGenTextures(1, ids, 0);
+                midTex = ids[0];
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, midTex);
+                GradeRenderer.texParams(GLES20.GL_TEXTURE_2D, GLES20.GL_NEAREST);
+                GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, w, h, 0, GLES20.GL_RGBA,
+                        GLES20.GL_UNSIGNED_BYTE, null);
+                GLES20.glGenFramebuffers(1, ids, 0);
+                fbo = ids[0];
+                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo);
+                GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0,
+                        GLES20.GL_TEXTURE_2D, midTex, 0);
+                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+            }
             st = new SurfaceTexture(tex);
             final Object lock = new Object();
             final boolean[] avail = {false};
@@ -136,9 +157,16 @@ final class VideoGrader {
             }
 
             GradeRenderer.Params pp = new GradeRenderer.Params();
+            GradeRenderer.Params p1 = new GradeRenderer.Params();
+            p1.denoise = Math.min(1f, denoise * 1.1f);
+            p1.texelX = 1f / w;
+            p1.texelY = 1f / h;
             pp.lut = lut != null;
             pp.grain = grain;
             pp.vignette = vignette;
+            pp.sharpen = sharpen;
+            pp.denoise = twoPass ? Math.min(1f, (denoise - 0.45f) * 1.6f) : Math.min(1f, denoise * 1.1f);
+            pp.step = twoPass ? 2f : 1f;
             pp.texelX = 1f / w;
             pp.texelY = 1f / h;
             float[] m = new float[16];
@@ -181,7 +209,15 @@ final class VideoGrader {
                             st.updateTexImage();
                             st.getTransformMatrix(m);
                             pp.time = (frame++ % 1000) / 10f;
-                            ren.draw(tex, m, w, h, pp);
+                            if (twoPass) {
+                                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo);
+                                ren.draw(tex, m, w, h, p1);
+                                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+                                // the intermediate already has the right orientation: draw it 1:1
+                                ren2.draw(midTex, GradeRenderer.IDENTITY, w, h, pp);
+                            } else {
+                                ren.draw(tex, m, w, h, pp);
+                            }
                             egl.presentationTime(es, info.presentationTimeUs * 1000L);
                             egl.swap(es);
                             if (durUs > 0) progress.onProgress(Math.min(0.99f, info.presentationTimeUs / (float) durUs));
@@ -265,6 +301,9 @@ final class VideoGrader {
             }
             try {
                 if (ren != null) ren.release();
+                if (ren2 != null) ren2.release();
+                if (midTex != 0) GLES20.glDeleteTextures(1, new int[]{midTex}, 0);
+                if (fbo != 0) GLES20.glDeleteFramebuffers(1, new int[]{fbo}, 0);
                 if (egl != null) {
                     egl.destroy(es);
                     egl.release();

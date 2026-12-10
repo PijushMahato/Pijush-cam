@@ -55,7 +55,7 @@ public class EditorActivity extends Activity {
     private boolean isVideo;
     private Bitmap base;          // downscaled original for preview
     private final Grade grade = new Grade();
-    private float grain = 0f, vignette = 0f;
+    private float grain = 0f, vignette = 0f, denoise = 0f, sharpen = 0f;
 
     private ImageView image;
     private TextView title;
@@ -83,7 +83,8 @@ public class EditorActivity extends Activity {
     @Override
     protected void onDestroy() {
         cancelExport = true;
-        worker.shutdownNow();
+        worker.execute(GpuPhoto::releaseCurrent); // GPU context lives on the worker thread
+        worker.shutdown();
         super.onDestroy();
     }
 
@@ -174,26 +175,46 @@ public class EditorActivity extends Activity {
     private void refreshPreview() {
         if (base == null) return;
         final int gen = previewGen.incrementAndGet();
+        final GpuPhoto.Fx fx = currentFx();
         final Grade g = grade.copy();
-        final float gr = grain, vg = vignette;
         final Bitmap src = base;
         worker.execute(() -> {
             if (gen != previewGen.get()) return;
-            Bitmap out = render(src, g, gr, vg);
+            fx.lut = lutFor(g);
+            Bitmap out = Bitmap.createBitmap(src.getWidth(), src.getHeight(), Bitmap.Config.ARGB_8888);
+            GpuPhoto.run(src, out, fx);
             if (gen != previewGen.get()) return;
             main.post(() -> image.setImageBitmap(out));
         });
     }
 
-    private static Bitmap render(Bitmap src, Grade g, float grain, float vignette) {
-        int w = src.getWidth(), h = src.getHeight();
-        int[] px = new int[w * h];
-        src.getPixels(px, 0, w, 0, 0, w, h);
-        if (!g.isIdentity()) g.build().applyArgb(px, 0, px.length);
-        Grade.applySpatial(px, 0, w, h, 0, h, grain, vignette, 7);
-        Bitmap out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-        out.setPixels(px, 0, w, 0, 0, w, h);
-        return out;
+    /** Snapshot of the spatial settings (LUT is filled in on the worker). */
+    private GpuPhoto.Fx currentFx() {
+        GpuPhoto.Fx fx = new GpuPhoto.Fx();
+        fx.denoise = denoise;
+        fx.sharpen = sharpen;
+        fx.grain = grain;
+        fx.vignette = vignette;
+        fx.seed = 7;
+        return fx;
+    }
+
+    // LUT cache so dragging a slider that does not change the colours does not rebuild it
+    private Grade lastGrade;
+    private Grade.Lut lastLut;
+
+    private Grade.Lut lutFor(Grade g) {
+        if (g.isIdentity()) return null;
+        if (lastGrade != null && sameGrade(lastGrade, g)) return lastLut;
+        lastLut = g.build();
+        lastGrade = g;
+        return lastLut;
+    }
+
+    private static boolean sameGrade(Grade a, Grade b) {
+        return a.lookId.equals(b.lookId) && a.strength == b.strength && a.exposure == b.exposure
+                && a.contrast == b.contrast && a.temperature == b.temperature && a.tint == b.tint
+                && a.saturation == b.saturation && a.logInput == b.logInput && a.custom == b.custom;
     }
 
     // ------------------------------------------------------------------ export
@@ -210,17 +231,19 @@ public class EditorActivity extends Activity {
                 .setNegativeButton("Cancel", (d, w) -> cancelExport = true)
                 .show();
         final Grade g = grade.copy();
-        final float gr = grain, vg = vignette;
+        final GpuPhoto.Fx fx = currentFx();
         worker.execute(() -> {
             String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
             Uri out = null;
             try {
-                Grade.Lut lut = g.isIdentity() ? null : g.build();
+                Grade.Lut lut = lutFor(g);
+                fx.lut = lut;
                 if (isVideo) {
                     out = insert(MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
                             "PC_EDIT_" + stamp + ".mp4", "video/mp4");
                     try (ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(out, "rw")) {
-                        VideoGrader.run(this, source, pfd.getFileDescriptor(), lut, gr, vg, new VideoGrader.Progress() {
+                        VideoGrader.run(this, source, pfd.getFileDescriptor(), lut, fx.grain, fx.vignette,
+                                fx.denoise, fx.sharpen, new VideoGrader.Progress() {
                             @Override
                             public void onProgress(float f) {
                                 main.post(() -> bar.setProgress(Math.round(f * 1000)));
@@ -236,31 +259,24 @@ public class EditorActivity extends Activity {
                     Bitmap full = ImageDecoder.decodeBitmap(ImageDecoder.createSource(getContentResolver(), source),
                             (dec, info, src) -> {
                                 dec.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
-                                dec.setMutableRequired(true);
                                 int w = info.getSize().getWidth(), h = info.getSize().getHeight();
-                                float s = Math.min(1f, 9000f / Math.max(w, h));
+                                // two full-size bitmaps must fit in memory: cap at ~28 MP
+                                float s = Math.min(1f, 6144f / Math.max(w, h));
                                 if (s < 1f) dec.setTargetSize(Math.round(w * s), Math.round(h * s));
                             });
-                    if (full.getConfig() != Bitmap.Config.ARGB_8888) full = full.copy(Bitmap.Config.ARGB_8888, true);
-                    int w = full.getWidth(), h = full.getHeight();
-                    int strip = 128;
-                    int[] px = new int[w * strip];
-                    for (int y = 0; y < h; y += strip) {
-                        if (cancelExport) throw new InterruptedException("cancelled");
-                        int rows = Math.min(strip, h - y);
-                        full.getPixels(px, 0, w, 0, y, w, rows);
-                        if (lut != null) lut.applyArgb(px, 0, w * rows);
-                        Grade.applySpatial(px, 0, w, h, y, rows, gr, vg, 7);
-                        full.setPixels(px, 0, w, 0, y, w, rows);
-                        final int p = Math.round(900f * (y + rows) / h);
-                        main.post(() -> bar.setProgress(p));
-                    }
+                    if (full.getConfig() != Bitmap.Config.ARGB_8888) full = full.copy(Bitmap.Config.ARGB_8888, false);
+                    main.post(() -> bar.setProgress(300));
+                    if (cancelExport) throw new InterruptedException("cancelled");
+                    Bitmap done = Bitmap.createBitmap(full.getWidth(), full.getHeight(), Bitmap.Config.ARGB_8888);
+                    GpuPhoto.run(full, done, fx);
+                    full.recycle();
+                    main.post(() -> bar.setProgress(900));
                     out = insert(MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
                             "PC_EDIT_" + stamp + ".jpg", "image/jpeg");
                     try (OutputStream os = getContentResolver().openOutputStream(out)) {
-                        full.compress(Bitmap.CompressFormat.JPEG, 95, os);
+                        done.compress(Bitmap.CompressFormat.JPEG, 95, os);
                     }
-                    full.recycle();
+                    done.recycle();
                 }
                 ContentValues cv = new ContentValues();
                 cv.put(MediaStore.MediaColumns.IS_PENDING, 0);
@@ -444,6 +460,8 @@ public class EditorActivity extends Activity {
         addSlider(controls, "Temperature", -100, 100, 0, v -> grade.temperature = v / 100f);
         addSlider(controls, "Tint", -100, 100, 0, v -> grade.tint = v / 100f);
         addSlider(controls, "Saturation", -100, 100, 0, v -> grade.saturation = v / 100f);
+        addSlider(controls, "Denoise", 0, 100, 0, v -> denoise = v / 100f);
+        addSlider(controls, "Sharpen / Soften", -100, 100, 0, v -> sharpen = v / 100f);
         addSlider(controls, "Film grain", 0, 100, 0, v -> grain = v / 100f);
         addSlider(controls, "Vignette", 0, 100, 0, v -> vignette = v / 100f);
         root.addView(sv, new LinearLayout.LayoutParams(-1, 0, 1f));

@@ -15,7 +15,14 @@ CMF Phone 2 Pro (aur dusre Android 11+ phones) ke liye pro camera app.
 - Live preview (GPU), video me bake ON/OFF, photo JPG pe apply
 - Apni .cube LUT import, sab looks .cube me export (`Download/PijushCam LUTs`) – DaVinci / Premiere / VN me use karo
 - `PijushLog to Normal.cube` – FLAT LOG footage ka exact conversion
-- **✎ EDIT** – kisi bhi photo/video pe look + exposure/contrast/temp/tint/saturation/grain/vignette, phir export
+- **✎ EDIT** – kisi bhi photo/video pe look + exposure/contrast/temp/tint/saturation + **GPU denoise** + sharpen/soften + grain/vignette, phir export
+
+## GPU engine
+Ek hi shader: edge-aware denoise (luma + chroma, 1–2 pass) → sharpen/soften → 3D LUT → vignette → grain → letterbox.
+Camera preview, recording, HDR+/Night finishing, photo look aur editor sab isi se chalte hain (tiles me, koi seam nahi).
+
+## Video recorder
+Apna MP4 recorder (MediaCodec + AudioRecord + MediaMuxer): audio aur video ek hi clock pe, isliye length hamesha sahi.
 
 ## Pro controls
 ISO, shutter, manual focus, WB, EV, zoom (0.6x/1x/2x…), tap-to-focus, grid, volume button shutter,
