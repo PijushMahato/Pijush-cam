@@ -28,6 +28,10 @@ public final class RawPipeline {
         public float maxGain = 16f;
         public float localTone = 0.55f;    // 0 = off, 1 = strong shadow lift
         public float saturation = 1.08f;
+        /** Extra colour in display space (tuned against the phone's own JPEGs). */
+        public float displaySaturation = 1.12f;
+        /** 0..1: how much of the haze floor (darkest 0.4% of the image) to remove. */
+        public float blackPointWeight = 0.5f;
         public Grade.Lut lut;              // optional look
     }
 
@@ -116,6 +120,24 @@ public final class RawPipeline {
         final float compress = 1f - 0.6f * Math.max(0f, Math.min(1f, p.localTone));
         final float g0 = gain;
 
+        // 3b) haze floor: where would the darkest 0.4% land after tone mapping? (dehaze black point)
+        float bp = 0f;
+        if (p.blackPointWeight > 0f) {
+            float[] samp = new float[(qy.length + 10) / 11];
+            int n = 0;
+            for (int i = 0; i < qy.length && n < samp.length; i += 11) {
+                int qx = i % qw, qyy = i / qw;
+                float lb = bilinear(baseF, bw, bh, qx / (float) bs - 0.5f, qyy / (float) bs - 0.5f);
+                float lg = (float) Math.exp((logMid + (lb - logMid) * compress) - lb);
+                lg = Math.max(0.5f, Math.min(6f, lg));
+                samp[n++] = Grade.linearToSrgb(aces(qy[i] * g0 * lg));
+            }
+            java.util.Arrays.sort(samp, 0, n);
+            bp = Math.min(0.07f, samp[(int) (n * 0.004f)]) * p.blackPointWeight;
+        }
+        final float blackPoint = bp;
+        final float bpScale = 1f / (1f - bp);
+
         // 4) demosaic + colour + tone, strip by strip
         int[] strip = new int[W * STRIP];
         float[] tmp = new float[0];
@@ -156,6 +178,14 @@ public final class RawPipeline {
                     float r8 = Grade.linearToSrgb(Grade.clamp01(R));
                     float g8 = Grade.linearToSrgb(Grade.clamp01(G));
                     float b8 = Grade.linearToSrgb(Grade.clamp01(B));
+                    // display-space finishing: remove the haze floor, then a little extra colour
+                    r8 = Math.max(0f, (r8 - blackPoint) * bpScale);
+                    g8 = Math.max(0f, (g8 - blackPoint) * bpScale);
+                    b8 = Math.max(0f, (b8 - blackPoint) * bpScale);
+                    float dl = 0.2126f * r8 + 0.7152f * g8 + 0.0722f * b8;
+                    r8 = Grade.clamp01(dl + (r8 - dl) * p.displaySaturation);
+                    g8 = Grade.clamp01(dl + (g8 - dl) * p.displaySaturation);
+                    b8 = Grade.clamp01(dl + (b8 - dl) * p.displaySaturation);
                     if (p.lut != null) {
                         p.lut.sample(r8, g8, b8, o);
                         r8 = o[0];

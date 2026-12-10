@@ -1675,8 +1675,9 @@ public class MainActivity extends Activity implements GlEngine.Callback {
             job.lut = lut;
             job.grain = grain;
             job.vignette = vignette;
-            job.denoise = Math.min(1f, (night ? 0.5f : 0.25f) + photoDenoise * 0.5f);
-            job.sharpen = Math.max(-1f, Math.min(1f, (night ? 0.25f : 0.35f) + photoSharpen));
+            // tuned on real CMF Phone 2 Pro shots against the phone's own JPEG
+            job.denoise = Math.min(1f, (night ? 0.45f : 0.12f) + photoDenoise * 0.5f);
+            job.sharpen = Math.max(-1f, Math.min(1f, (night ? 0.35f : 0.5f) + photoSharpen));
             job.base = "PC_" + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date())
                     + (night ? "_NIGHT" : "_HDR");
             burst = job;
@@ -1864,8 +1865,8 @@ public class MainActivity extends Activity implements GlEngine.Callback {
                     p.shadingCols = cols;
                 }
             }
-            p.key = job.night ? 0.2f : 0.18f;
-            p.maxGain = job.night ? 32f : 12f;
+            p.key = job.night ? 0.24f : 0.26f;   // +0.5 EV vs v2.2: it was too dark and flat
+            p.maxGain = job.night ? 32f : 16f;
             p.localTone = job.night ? 0.65f : 0.55f;
             p.lut = null; // the look is applied on the GPU below, together with denoise + sharpen
             final Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
