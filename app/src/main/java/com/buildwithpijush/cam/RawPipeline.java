@@ -289,6 +289,100 @@ public final class RawPipeline {
         return g0;
     }
 
+    // ================================================================ editor development (no tone mapping)
+    /** WB/shading-corrected, clipped, normalised Bayer plane (step 1 of every development). */
+    private static float[] fPlane(short[] raw, Params p, int W, int H, int[] col, int[] chan) {
+        int[][] layouts = {{0, 1, 1, 2}, {1, 0, 2, 1}, {1, 2, 0, 1}, {2, 1, 1, 0}};
+        int[] lay = layouts[Math.max(0, Math.min(3, p.cfa))];
+        for (int i = 0; i < 4; i++) {
+            col[i] = lay[i];
+            chan[i] = lay[i] == 0 ? 0 : lay[i] == 2 ? 3 : (i / 2 == 0 ? 1 : 2);
+        }
+        final float clip = Math.min(Math.min(p.wb[0], p.wb[3]), Math.min(p.wb[1], p.wb[2]));
+        final float[] f = new float[W * H];
+        IntStream.range(0, H).parallel().forEach(y -> {
+            for (int x = 0; x < W; x++) {
+                int pos = (y & 1) * 2 + (x & 1);
+                float v = ((raw[y * p.width + x] & 0xFFFF) - p.black[pos]) / (p.white - p.black[pos]);
+                if (p.shading != null) v *= shadingGain(p, chan[pos], x, y, W, H);
+                v *= p.wb[chan[pos]];
+                f[y * W + x] = Math.max(0f, Math.min(v, clip)) / clip;
+            }
+        });
+        return f;
+    }
+
+    /** Linear sRGB (may be out of gamut) -> PijushLog ARGB, keeping hue when a channel goes negative. */
+    private static int logPixel(float r, float g, float b) {
+        float mn = Math.min(r, Math.min(g, b));
+        if (mn < 0f) {
+            float y = Math.max(0f, 0.2126f * r + 0.7152f * g + 0.0722f * b);
+            float k = y / (y - mn);
+            r = y + (r - y) * k;
+            g = y + (g - y) * k;
+            b = y + (b - y) * k;
+        }
+        return 0xFF000000 | (to8(Grade.linearToLog(r)) << 16) | (to8(Grade.linearToLog(g)) << 8) | to8(Grade.linearToLog(b));
+    }
+
+    /**
+     * Full-resolution development for the editor: demosaic + colour matrix, no gain and no tone
+     * curve, written as PijushLog so every recorded value (up to sensor white) survives in 8 bits.
+     */
+    public static void developLog(short[] raw, Params p, RowSink sink) {
+        final int W = p.width & ~1, H = p.height & ~1;
+        final int[] col = new int[4], chan = new int[4];
+        final float[] f = fPlane(raw, p, W, H, col, chan);
+        final float[] m = p.ccm;
+        int[] strip = new int[W * STRIP];
+        for (int y0 = 0; y0 < H; y0 += STRIP) {
+            final int ys = y0, ye = Math.min(H, y0 + STRIP);
+            IntStream.range(ys, ye).parallel().forEach(y -> {
+                float[] rgb = new float[3];
+                int ro = (y - ys) * W;
+                for (int x = 0; x < W; x++) {
+                    demosaic(f, W, H, x, y, col, rgb);
+                    strip[ro + x] = logPixel(m[0] * rgb[0] + m[1] * rgb[1] + m[2] * rgb[2],
+                            m[3] * rgb[0] + m[4] * rgb[1] + m[5] * rgb[2],
+                            m[6] * rgb[0] + m[7] * rgb[1] + m[8] * rgb[2]);
+                }
+            });
+            sink.rows(ys, strip, ye - ys);
+        }
+    }
+
+    /** Fast half-resolution development (one pixel per 2x2 Bayer cell, no demosaic) for previews. */
+    public static int[] developLogHalf(short[] raw, Params p) {
+        final int W = p.width & ~1, H = p.height & ~1, qw = W / 2, qh = H / 2;
+        final int[] col = new int[4], chan = new int[4];
+        int[][] layouts = {{0, 1, 1, 2}, {1, 0, 2, 1}, {1, 2, 0, 1}, {2, 1, 1, 0}};
+        int[] lay = layouts[Math.max(0, Math.min(3, p.cfa))];
+        for (int i = 0; i < 4; i++) {
+            col[i] = lay[i];
+            chan[i] = lay[i] == 0 ? 0 : lay[i] == 2 ? 3 : (i / 2 == 0 ? 1 : 2);
+        }
+        final float clip = Math.min(Math.min(p.wb[0], p.wb[3]), Math.min(p.wb[1], p.wb[2]));
+        final float[] m = p.ccm;
+        final int[] out = new int[qw * qh];
+        IntStream.range(0, qh).parallel().forEach(qy -> {
+            for (int qx = 0; qx < qw; qx++) {
+                float r = 0, g = 0, b = 0;
+                for (int k = 0; k < 4; k++) {
+                    int x = qx * 2 + (k & 1), y = qy * 2 + (k >> 1);
+                    float v = ((raw[y * p.width + x] & 0xFFFF) - p.black[k]) / (p.white - p.black[k]);
+                    if (p.shading != null) v *= shadingGain(p, chan[k], x, y, W, H);
+                    v = Math.max(0f, Math.min(v * p.wb[chan[k]], clip)) / clip;
+                    if (col[k] == 0) r = v;
+                    else if (col[k] == 2) b = v;
+                    else g += v * 0.5f;
+                }
+                out[qy * qw + qx] = logPixel(m[0] * r + m[1] * g + m[2] * b, m[3] * r + m[4] * g + m[5] * b,
+                        m[6] * r + m[7] * g + m[8] * b);
+            }
+        });
+        return out;
+    }
+
     private static int to8(float v) {
         int i = Math.round(v * 255f);
         return i < 0 ? 0 : (i > 255 ? 255 : i);
