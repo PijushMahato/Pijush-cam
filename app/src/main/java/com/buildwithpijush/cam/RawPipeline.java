@@ -33,6 +33,11 @@ public final class RawPipeline {
         /** 0..1: how much of the haze floor (darkest 0.4% of the image) to remove. */
         public float blackPointWeight = 0.5f;
         public Grade.Lut lut;              // optional look
+        /** Exposure-fusion local tone mapping (HDR+ style). false = older base-map + ACES path. */
+        public boolean fusion = true;
+        public float[] fusionEvs = {0f, 1.5f, 3f};
+        /** Global S-curve after fusion (1 = none). */
+        public float contrast = 1.1f;
     }
 
     public interface RowSink {
@@ -88,6 +93,7 @@ public final class RawPipeline {
                 qy[j * qw + i] = Math.max(1e-5f, 0.2126f * R + 0.7152f * G + 0.0722f * B);
             }
         });
+        if (p.fusion) return renderFusion(f, W, H, col, qy, qw, qh, p, sink);
         double logSum = 0;
         int cnt = 0;
         for (int i = 0; i < qy.length; i += 7) {
@@ -198,6 +204,87 @@ public final class RawPipeline {
             sink.rows(ys, strip, ye - ys);
         }
         return gain;
+    }
+
+    private static final float SHOULDER = 0.8f;
+
+    /** Exposure-fusion development (the default). */
+    private static float renderFusion(float[] f, int W, int H, int[] col, float[] qy, int qw, int qh,
+                                      Params p, RowSink sink) {
+        final float[] m = p.ccm;
+        final ToneFusion tf = ToneFusion.build(qy, qw, qh, p.key, p.maxGain, p.exposureEv, p.fusionEvs);
+        final float g0 = tf.g0;
+        final float bp = Math.min(0.07f, tf.darkFloor) * Math.max(0f, p.blackPointWeight);
+        final float bpScale = 1f / (1f - bp);
+        final float k = p.contrast;
+        int[] strip = new int[W * STRIP];
+        for (int y0 = 0; y0 < H; y0 += STRIP) {
+            final int ys = y0, ye = Math.min(H, y0 + STRIP);
+            IntStream.range(ys, ye).parallel().forEach(y -> {
+                float[] rgb = new float[3];
+                float[] o = new float[3];
+                int ro = (y - ys) * W;
+                for (int x = 0; x < W; x++) {
+                    demosaic(f, W, H, x, y, col, rgb);
+                    float R = Math.max(0f, m[0] * rgb[0] + m[1] * rgb[1] + m[2] * rgb[2]) * g0;
+                    float G = Math.max(0f, m[3] * rgb[0] + m[4] * rgb[1] + m[5] * rgb[2]) * g0;
+                    float B = Math.max(0f, m[6] * rgb[0] + m[7] * rgb[1] + m[8] * rgb[2]) * g0;
+                    float Y = 0.2126f * R + 0.7152f * G + 0.0722f * B;
+                    float gain = tf.gainAt(x, y, Y);
+                    R *= gain;
+                    G *= gain;
+                    B *= gain;
+                    Y *= gain;
+                    // saturation in linear light
+                    R = Y + (R - Y) * p.saturation;
+                    G = Y + (G - Y) * p.saturation;
+                    B = Y + (B - Y) * p.saturation;
+                    // highlight shoulder: the brightest channel rolls off softly and over-bright colours
+                    // fade toward white at constant luminance (like film / phone ISPs), no hard channel clip
+                    float mx = Math.max(R, Math.max(G, B));
+                    if (mx > SHOULDER) {
+                        float t = (mx - SHOULDER) / (1f - SHOULDER);
+                        float target = SHOULDER + (1f - SHOULDER) * (t / (1f + t));
+                        if (Y >= target) {
+                            R = G = B = Math.min(1f, Y);
+                        } else {
+                            float c = (target - Y) / (mx - Y);
+                            R = Y + (R - Y) * c;
+                            G = Y + (G - Y) * c;
+                            B = Y + (B - Y) * c;
+                        }
+                    }
+                    float r8 = Grade.linearToSrgb(Grade.clamp01(R));
+                    float g8 = Grade.linearToSrgb(Grade.clamp01(G));
+                    float b8 = Grade.linearToSrgb(Grade.clamp01(B));
+                    if (k != 1f) {
+                        r8 = Grade.sCurve(r8, k);
+                        g8 = Grade.sCurve(g8, k);
+                        b8 = Grade.sCurve(b8, k);
+                    }
+                    r8 = Math.max(0f, (r8 - bp) * bpScale);
+                    g8 = Math.max(0f, (g8 - bp) * bpScale);
+                    b8 = Math.max(0f, (b8 - bp) * bpScale);
+                    float dl = 0.2126f * r8 + 0.7152f * g8 + 0.0722f * b8;
+                    // gamut-aware vibrance: boost colour only as far as no channel clips
+                    float ds = p.displaySaturation;
+                    float m8 = Math.max(r8, Math.max(g8, b8));
+                    if (ds > 1f && m8 > dl + 1e-4f) ds = Math.min(ds, Math.max(1f, (0.985f - dl) / (m8 - dl)));
+                    r8 = Grade.clamp01(dl + (r8 - dl) * ds);
+                    g8 = Grade.clamp01(dl + (g8 - dl) * ds);
+                    b8 = Grade.clamp01(dl + (b8 - dl) * ds);
+                    if (p.lut != null) {
+                        p.lut.sample(r8, g8, b8, o);
+                        r8 = o[0];
+                        g8 = o[1];
+                        b8 = o[2];
+                    }
+                    strip[ro + x] = 0xFF000000 | (to8(r8) << 16) | (to8(g8) << 8) | to8(b8);
+                }
+            });
+            sink.rows(ys, strip, ye - ys);
+        }
+        return g0;
     }
 
     private static int to8(float v) {

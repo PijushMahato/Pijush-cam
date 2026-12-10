@@ -24,13 +24,14 @@ final class GlEngine {
     interface Callback {
         void onCameraTexture(SurfaceTexture cameraTexture);
 
-        void onLuma(float luma);
+        /** ~5 times a second while metering: centre-weighted luma 0..1 and a 64-bin luma histogram. */
+        void onMeter(float luma, int[] histogram);
 
         void onGlError(String message);
     }
 
     private static final String TAG = "PijushCam.GL";
-    private static final int METER_W = 32, METER_H = 18;
+    private static final int METER_W = 64, METER_H = 36;
 
     private final HandlerThread thread;
     private final Handler h;
@@ -54,7 +55,8 @@ final class GlEngine {
     private volatile boolean lutPreview = true, bake = false;
     private volatile float grain = 0f, vignette = 0f, sharpen = 0f, denoise = 0f;
     private volatile boolean meter = false;
-    private volatile float bars = 0f;
+    private volatile boolean zebra, peaking;
+    private volatile int encW, encH;
     private volatile Grade.Lut pendingLut;
     private volatile boolean lutDirty;
 
@@ -133,13 +135,19 @@ final class GlEngine {
         meter = on;
     }
 
-    /** 2.39:1 letterbox bars burned into the recording (0 = off). */
-    void setBars(float limit) {
-        bars = limit;
+    void setAssist(boolean zebra, boolean peaking) {
+        this.zebra = zebra;
+        this.peaking = peaking;
     }
 
-    /** Starts (surface != null) or stops drawing into a video encoder. Blocks until done. */
-    boolean setEncoder(Surface surface) {
+    /**
+     * Starts (surface != null) or stops drawing into a video encoder. Blocks until done.
+     * encW x encH may be smaller than the camera buffer: then the centre of the frame is recorded
+     * (real widescreen crop, e.g. 3840x1600 for 2.40:1), not black bars.
+     */
+    boolean setEncoder(Surface surface, int encW, int encH) {
+        this.encW = encW;
+        this.encH = encH;
         final boolean[] ok = {true};
         runSync(() -> {
             if (egl == null) {
@@ -236,6 +244,8 @@ final class GlEngine {
             pp.time = t;
             pp.texelX = 1f / Math.max(1, bufW);
             pp.texelY = 1f / Math.max(1, bufH);
+            pp.zebra = zebra;
+            pp.peaking = peaking;
             ren.draw(oesTex, mtx, egl.width(previewSurf), egl.height(previewSurf), pp);
             egl.swap(previewSurf);
 
@@ -249,11 +259,11 @@ final class GlEngine {
                 pp.lut = bake;
                 pp.grain = bake ? grain : 0f;
                 pp.vignette = bake ? vignette : 0f;
-                pp.bars = bake ? bars : 0f;
                 pp.sharpen = sharpen;
                 pp.denoise = denoise;
                 pp.time = t;
-                ren.draw(oesTex, GradeRenderer.FLIP_Y, bufW, bufH, pp);
+                int ew = encW > 0 ? Math.min(encW, bufW) : bufW, eh = encH > 0 ? Math.min(encH, bufH) : bufH;
+                ren.draw(oesTex, cropMatrix((float) ew / bufW, (float) eh / bufH), ew, eh, pp);
                 egl.presentationTime(encSurf, encoderTime(ts));
                 egl.swap(encSurf);
                 egl.makeCurrent(previewSurf);
@@ -261,6 +271,21 @@ final class GlEngine {
         } catch (Exception e) {
             Log.e(TAG, "draw", e);
         }
+    }
+
+    private final float[] cropM = new float[16];
+
+    /** FLIP_Y that also samples only the central sx x sy part of the frame. */
+    private float[] cropMatrix(float sx, float sy) {
+        float[] m = cropM;
+        java.util.Arrays.fill(m, 0f);
+        m[0] = sx;
+        m[5] = -sy;
+        m[10] = 1f;
+        m[12] = (1f - sx) / 2f;
+        m[13] = (1f + sy) / 2f;
+        m[15] = 1f;
+        return m;
     }
 
     /**
@@ -297,16 +322,19 @@ final class GlEngine {
         GLES20.glReadPixels(0, 0, METER_W, METER_H, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, meterBuf);
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
         double s = 0, norm = 0;
+        int[] hist = new int[64];
         for (int y = 0; y < METER_H; y++) {
             for (int x = 0; x < METER_W; x++) {
                 int i = (y * METER_W + x) * 4;
                 float r = (meterBuf.get(i) & 255) / 255f, g = (meterBuf.get(i + 1) & 255) / 255f, b = (meterBuf.get(i + 2) & 255) / 255f;
+                float l = 0.2126f * r + 0.7152f * g + 0.0722f * b;
                 float dx = (x - METER_W / 2f) / METER_W, dy = (y - METER_H / 2f) / METER_H;
                 float wgt = 1.5f - (dx * dx + dy * dy) * 2f;
-                s += (0.2126 * r + 0.7152 * g + 0.0722 * b) * wgt;
+                s += l * wgt;
                 norm += wgt;
+                hist[Math.min(63, (int) (l * 64f))]++;
             }
         }
-        cb.onLuma((float) (s / norm));
+        cb.onMeter((float) (s / norm), hist);
     }
 }

@@ -10,19 +10,27 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.ImageFormat;
 import android.graphics.Insets;
 import android.graphics.Rect;
+import android.graphics.RectF;
 import android.graphics.SurfaceTexture;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorManager;
 import android.hardware.camera2.CameraAccessException;
 import android.hardware.camera2.CameraCaptureSession;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraDevice;
+import android.hardware.camera2.CameraExtensionCharacteristics;
+import android.hardware.camera2.CameraExtensionSession;
 import android.hardware.camera2.CameraManager;
 import android.hardware.camera2.CameraMetadata;
 import android.hardware.camera2.CaptureFailure;
@@ -33,6 +41,7 @@ import android.hardware.camera2.TotalCaptureResult;
 import android.hardware.camera2.params.BlackLevelPattern;
 import android.hardware.camera2.params.ColorSpaceTransform;
 import android.hardware.camera2.params.DynamicRangeProfiles;
+import android.hardware.camera2.params.ExtensionSessionConfiguration;
 import android.hardware.camera2.params.LensShadingMap;
 import android.hardware.camera2.params.MeteringRectangle;
 import android.hardware.camera2.params.OutputConfiguration;
@@ -60,10 +69,13 @@ import android.util.Range;
 import android.util.Rational;
 import android.util.Size;
 import android.util.SizeF;
+import android.view.GestureDetector;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.OrientationEventListener;
+import android.view.ScaleGestureDetector;
 import android.view.Surface;
 import android.view.TextureView;
 import android.view.View;
@@ -104,9 +116,10 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * PijushCam v2: Camera2 + GPU engine.
- * Modes: NIGHT / HDR+ (RAW burst merge, our own RAW developer), PHOTO (RAW+JPG), VIDEO, CINEMA
- * (24fps, 180-degree shutter with auto-ISO, no over-sharpening, live LUT, grain, letterbox).
+ * PijushCam v3: Camera2 + GPU engine.
+ * Modes: NIGHT / HDR+ (RAW burst merge + exposure-fusion RAW developer, or the phone's own engine via
+ * Camera2 Extensions), PHOTO (auto), PRO (manual dials), VIDEO, CINE (real 2.40:1 crop, 24fps,
+ * flicker-safe 180-degree shutter with auto-ISO, no over-sharpening, live LUT, grain).
  */
 public class MainActivity extends Activity implements GlEngine.Callback {
 
@@ -115,15 +128,20 @@ public class MainActivity extends Activity implements GlEngine.Callback {
     private static final int ACCENT = Views.ACCENT;
     private static final int REQ_PERM = 1, REQ_CUBE = 2;
 
-    static final int MODE_NIGHT = 0, MODE_HDR = 1, MODE_PHOTO = 2, MODE_VIDEO = 3, MODE_CINEMA = 4;
-    private static final String[] MODE_NAMES = {"NIGHT", "HDR+", "PHOTO", "VIDEO", "CINEMA"};
+    static final int MODE_NIGHT = 0, MODE_HDR = 1, MODE_PHOTO = 2, MODE_PRO = 3, MODE_VIDEO = 4, MODE_CINEMA = 5;
+    private static final String[] MODE_NAMES = {"NIGHT", "HDR+", "PHOTO", "PRO", "VIDEO", "CINE"};
     private static final int FMT_RAW_JPG = 0, FMT_JPG = 1, FMT_RAW = 2;
-    private static final int P_ISO = 0, P_SHUT = 1, P_FOCUS = 2, P_WB = 3, P_EV = 4, P_ZOOM = 5;
-    private static final String[] P_NAMES = {"ISO", "SHUTTER", "FOCUS", "WB", "EV", "ZOOM"};
+    private static final int P_ISO = 0, P_SHUT = 1, P_WB = 2, P_FOCUS = 3, P_EV = 4;
+    private static final String[] P_NAMES = {"ISO", "S", "WB", "F", "EV"};
+    private static final String[] P_TITLES = {"ISO", "SHUTTER", "WHITE BALANCE", "FOCUS", "EXPOSURE"};
+    private static final float[] CROP_RATIOS = {2.40f, 1.85f, 0f};
+    private static final String[] CROP_NAMES = {"2.40:1", "1.85:1", "16:9"};
+    private static final int[] HDR_FRAMES = {4, 6, 8, 10}, NIGHT_FRAMES = {6, 8, 10, 12, 15};
+    private static final int FLICKER_50 = 0, FLICKER_60 = 1, FLICKER_AUTO = 2;
+    private static final String VERSION = "3.0";
     private static final int PROF_STD = 0, PROF_NATURAL = 1, PROF_FLAT = 2;
     private static final String[] PROF_NAMES = {"STANDARD", "NATURAL", "FLAT LOG"};
     private static final int[] BITRATES_MBPS = {20, 50, 100, 150, 200};
-    private static final float BARS_239 = (16f / 9f) / 2.39f;
 
     // ======================================================================== data classes
     static class CamInfo {
@@ -192,7 +210,11 @@ public class MainActivity extends Activity implements GlEngine.Callback {
     private float evStep = 1f / 3f;
     private int[] awbModes = {CameraMetadata.CONTROL_AWB_MODE_AUTO};
     private Range<Float> zoomRange;
-    private boolean hasAf, hasOis, hasEis, hasCurve, hasEdgeOff, hasShadingMap;
+    private boolean hasAf, hasOis, hasEis, hasCurve, hasEdgeOff, hasShadingMap, hasNrMinimal;
+    private int[] extSupported = new int[0];    // Camera2 Extensions (phone's own Night / HDR)
+    private CameraExtensionCharacteristics extChars;
+    private CameraExtensionSession extSession;
+    private boolean oemFailed;
     private int maxCurvePts = 64, maxAfRegions, maxAeRegions, sensorOrient = 90;
     private Rect activeArray;
     private Range<Integer>[] fpsRanges;
@@ -203,6 +225,7 @@ public class MainActivity extends Activity implements GlEngine.Callback {
     private int vSizeIdx = 0, vFps = 30, vBitrateIdx = 2, profile = PROF_NATURAL;
     private boolean eisOn = false;
     private String vMime = MediaFormat.MIMETYPE_VIDEO_HEVC;
+    private int codecPref = 0; // 0 = HEVC when possible, 1 = H.264
     private int vMaxBitrate = 200_000_000;
 
     // user settings
@@ -214,12 +237,17 @@ public class MainActivity extends Activity implements GlEngine.Callback {
     private float focusDist = 0f, zoom = 1f;
     private int awbIdx = 0, evIdx = 0;
     private MeteringRectangle tapRect;
+    private boolean aeAfLock;
     private int selParam = -1;
+    private int hdrFrames = 6, nightFrames = 8, timerSec = 0, flicker = FLICKER_50;
+    private boolean useOem, levelOn = true, histOn = true, zebraOn, peakOn, volKey = true;
 
     // cinema
-    private boolean shutter180 = true, autoIso = true, barsOn = false;
+    private boolean shutter180 = true, autoIso = true;
+    private int cropIdx = 0;
     private int cineIso = 100;
     private long lastMeterWarn = 0;
+    private volatile String ndNote = null;
 
     // grade
     private final Grade grade = new Grade();
@@ -229,7 +257,7 @@ public class MainActivity extends Activity implements GlEngine.Callback {
     private float photoSharpen = 0f, photoDenoise = 0f;
     private boolean bake = true;
     private final AtomicInteger lutGen = new AtomicInteger();
-    private ExecutorService lutExec, mergeExec, photoExec;
+    private ExecutorService lutExec, mergeExec, photoExec, thumbExec;
 
     // live values from the camera
     private volatile int lastIso = 100;
@@ -253,18 +281,29 @@ public class MainActivity extends Activity implements GlEngine.Callback {
     private SharedPreferences prefs;
 
     // ======================================================================== UI
-    private FrameLayout root;
+    private FrameLayout root, sheetHost;
     private TextureView textureView;
     private Views.OverlayView overlay;
-    private LinearLayout topBar, bottom, sliderRow, zoomRow, modeRow;
-    private TextView infoText, statusText, sliderLabel, autoChip, lensChip, viewChip;
-    private TextView fmtChip, lookChip, gridChip, resChip, fpsChip, brChip, profChip, eisChip, bakeChip, s180Chip, barsChip;
-    private final TextView[] paramChips = new TextView[6];
-    private final TextView[] modeTabs = new TextView[5];
-    private SeekBar slider;
+    private Ui.HistogramView histView;
+    private LinearLayout topBar, bottom, hud, dialPanel, zoomPills, quickRow;
+    private Ui.IconView gearBtn, lookBtn, flipBtn;
+    private TextView statusText, infoLine, dialTitle, dialAuto;
+    private final TextView[] quick = new TextView[3];
+    private final TextView[] hudValue = new TextView[5];
+    private final TextView[] hudLabel = new TextView[5];
+    private final LinearLayout[] hudItem = new LinearLayout[5];
+    private Ui.RulerDial dial;
+    private Ui.ModeRail modeRail;
+    private Ui.ThumbView thumb;
     private Views.ShutterView shutter;
     private FrameLayout.LayoutParams statusLp;
     private OrientationEventListener orientListener;
+    private SensorManager sensors;
+    private float gX = 0f, gY = 9.8f;
+    private int insetTop, insetBottom, previewTop;
+    private double[] dialValues = new double[0];
+    private boolean sheetOpen;
+    private int countdown;
 
     // ======================================================================== lifecycle
 
@@ -282,6 +321,8 @@ public class MainActivity extends Activity implements GlEngine.Callback {
         lutExec = Executors.newSingleThreadExecutor();
         mergeExec = Executors.newSingleThreadExecutor();
         photoExec = Executors.newSingleThreadExecutor();
+        thumbExec = Executors.newSingleThreadExecutor();
+        sensors = (SensorManager) getSystemService(Context.SENSOR_SERVICE);
         loadPrefs();
         buildUi();
         orientListener = new OrientationEventListener(this) {
@@ -291,12 +332,13 @@ public class MainActivity extends Activity implements GlEngine.Callback {
                 int d = ((o + 45) / 90 * 90) % 360;
                 if (d != deviceOrient) {
                     deviceOrient = d;
-                    main.post(() -> overlay.setDeviceOrientation(d));
+                    main.post(() -> onDeviceRotated(d));
                 }
             }
         };
         discoverCameras();
         applyGrade();
+        thumbExec.execute(this::loadLatestThumb);
         String crash = CrashLog.takeCrash();
         if (crash != null) {
             main.postDelayed(() -> showTextDialog("Pichhli baar app crash hua tha",
@@ -309,6 +351,7 @@ public class MainActivity extends Activity implements GlEngine.Callback {
         super.onResume();
         startBg();
         if (orientListener.canDetectOrientation()) orientListener.enable();
+        registerLevel();
         hideStatusBar();
         if (!hasPerm(Manifest.permission.CAMERA)) {
             requestPermissions(new String[]{Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO}, REQ_PERM);
@@ -323,6 +366,8 @@ public class MainActivity extends Activity implements GlEngine.Callback {
         if (recording) stopRecording();
         closeCamera();
         orientListener.disable();
+        if (sensors != null) sensors.unregisterListener(levelListener);
+        cancelCountdown();
         stopBg();
         savePrefs();
         super.onPause();
@@ -336,6 +381,7 @@ public class MainActivity extends Activity implements GlEngine.Callback {
         photoExec.execute(GpuPhoto::releaseCurrent);
         mergeExec.shutdown();
         photoExec.shutdown();
+        thumbExec.shutdown();
         super.onDestroy();
     }
 
@@ -360,6 +406,7 @@ public class MainActivity extends Activity implements GlEngine.Callback {
                     String name = LutStore.importUri(this, u);
                     main.post(() -> {
                         selectLook("cube:" + name);
+                        rebuildSheet();
                         showStatus("✓ LUT import: " + name, 2500);
                     });
                 } catch (Exception e) {
@@ -371,8 +418,8 @@ public class MainActivity extends Activity implements GlEngine.Callback {
 
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
-        if (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN
-                || keyCode == KeyEvent.KEYCODE_CAMERA) {
+        boolean vol = keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN;
+        if ((vol && volKey && !sheetOpen) || keyCode == KeyEvent.KEYCODE_CAMERA) {
             if (event.getRepeatCount() == 0) onShutter();
             return true;
         }
@@ -417,13 +464,30 @@ public class MainActivity extends Activity implements GlEngine.Callback {
         return mode == MODE_NIGHT || mode == MODE_HDR;
     }
 
+    private boolean isProControls() {
+        return mode == MODE_PRO || isVideoMode();
+    }
+
+    private static int extFor(int m) {
+        return m == MODE_NIGHT ? CameraExtensionCharacteristics.EXTENSION_NIGHT : CameraExtensionCharacteristics.EXTENSION_HDR;
+    }
+
+    private boolean oemAvailable(int m) {
+        return Build.VERSION.SDK_INT >= 31 && cur != null && cur.physId == null && contains(extSupported, extFor(m));
+    }
+
+    /** NIGHT / HDR+ through the phone maker's own engine (Camera2 Extensions) instead of our RAW merge. */
+    private boolean oemActive() {
+        return useOem && !oemFailed && isBurstMode() && oemAvailable(mode);
+    }
+
     private boolean manualCapable() {
         return cur != null && cur.manual && isoRange != null && expRange != null;
     }
 
     // ======================================================================== prefs
     private void loadPrefs() {
-        mode = prefs.getInt("mode", MODE_PHOTO);
+        mode = prefs.getInt("mode3", MODE_PHOTO);
         if (mode < 0 || mode > MODE_CINEMA) mode = MODE_PHOTO;
         fmt = prefs.getInt("fmt", FMT_RAW_JPG);
         gridOn = prefs.getBoolean("grid", true);
@@ -442,7 +506,18 @@ public class MainActivity extends Activity implements GlEngine.Callback {
         vSizeIdx = prefs.getInt("vres", 0);
         eisOn = prefs.getBoolean("eis", false);
         shutter180 = prefs.getBoolean("s180", true);
-        barsOn = prefs.getBoolean("bars", false);
+        cropIdx = Math.max(0, Math.min(CROP_RATIOS.length - 1, prefs.getInt("crop", 0)));
+        hdrFrames = prefs.getInt("hdrN", 6);
+        nightFrames = prefs.getInt("nightN", 8);
+        timerSec = prefs.getInt("timer", 0);
+        flicker = prefs.getInt("flicker", FLICKER_50);
+        codecPref = prefs.getInt("codec", 0);
+        useOem = prefs.getBoolean("oem", false);
+        levelOn = prefs.getBoolean("level", true);
+        histOn = prefs.getBoolean("hist", true);
+        zebraOn = prefs.getBoolean("zebra", false);
+        peakOn = prefs.getBoolean("peak", false);
+        volKey = prefs.getBoolean("volkey", true);
         if (grade.lookId.startsWith("cube:")) {
             try {
                 grade.custom = LutStore.load(this, grade.lookId.substring(5));
@@ -457,14 +532,18 @@ public class MainActivity extends Activity implements GlEngine.Callback {
 
     private void savePrefs() {
         prefs.edit()
-                .putInt("mode", mode).putInt("fmt", fmt).putBoolean("grid", gridOn)
+                .putInt("mode3", mode).putInt("fmt", fmt).putBoolean("grid", gridOn)
                 .putString("look", grade.lookId).putFloat("strength", grade.strength)
                 .putFloat("grain", grain).putFloat("vignette", vignette)
                 .putFloat("vsharp", videoSharpen).putFloat("vden", videoDenoise)
                 .putFloat("psharp", photoSharpen).putFloat("pden", photoDenoise)
                 .putBoolean("bake", bake).putInt("profile", profile).putInt("vbr", vBitrateIdx)
                 .putInt("vfps", vFps).putInt("vres", vSizeIdx).putBoolean("eis", eisOn)
-                .putBoolean("s180", shutter180).putBoolean("bars", barsOn)
+                .putBoolean("s180", shutter180).putInt("crop", cropIdx)
+                .putInt("hdrN", hdrFrames).putInt("nightN", nightFrames).putInt("timer", timerSec)
+                .putInt("flicker", flicker).putInt("codec", codecPref).putBoolean("oem", useOem)
+                .putBoolean("level", levelOn).putBoolean("hist", histOn).putBoolean("zebra", zebraOn)
+                .putBoolean("peak", peakOn).putBoolean("volkey", volKey)
                 .apply();
     }
 
@@ -503,8 +582,11 @@ public class MainActivity extends Activity implements GlEngine.Callback {
     }
 
     @Override
-    public void onLuma(float luma) {
-        main.post(() -> onMeter(luma));
+    public void onMeter(float luma, int[] histogram) {
+        main.post(() -> {
+            if (histOn && histView != null) histView.setData(histogram);
+            onMeterLuma(luma);
+        });
     }
 
     @Override
@@ -519,7 +601,12 @@ public class MainActivity extends Activity implements GlEngine.Callback {
         boolean lutOn = !grade.isIdentity();
         engine.setOptions(lutOn, video && bake, grain, vignette,
                 video ? videoSharpen : photoSharpen, video ? videoDenoise : photoDenoise * 0.6f);
-        engine.setMetering(mode == MODE_CINEMA && shutter180 && autoIso && manualCapable());
+        engine.setMetering(histOn || cineAutoIso());
+        engine.setAssist(zebraOn, peakOn);
+    }
+
+    private boolean cineAutoIso() {
+        return mode == MODE_CINEMA && shutter180 && autoIso && manualCapable();
     }
 
     /** Rebuilds the LUT for the current look / mode in the background and sends it to the GPU. */
@@ -785,6 +872,20 @@ public class MainActivity extends Activity implements GlEngine.Callback {
         Integer mcp = logicalCh.get(CameraCharacteristics.TONEMAP_MAX_CURVE_POINTS);
         maxCurvePts = mcp != null ? mcp : 64;
         hasEdgeOff = contains(logicalCh.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES), CameraMetadata.EDGE_MODE_OFF);
+        hasNrMinimal = contains(logicalCh.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES),
+                CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL);
+        extSupported = new int[0];
+        extChars = null;
+        if (Build.VERSION.SDK_INT >= 31 && cur.physId == null) {
+            try {
+                extChars = manager.getCameraExtensionCharacteristics(cur.openId);
+                List<Integer> ex = extChars.getSupportedExtensions();
+                extSupported = new int[ex.size()];
+                for (int i = 0; i < ex.size(); i++) extSupported[i] = ex.get(i);
+            } catch (Throwable t) {
+                CrashLog.note("extensions", t);
+            }
+        }
         hasShadingMap = contains(logicalCh.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_LENS_SHADING_MAP_MODES),
                 CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON);
         maxAfRegions = nz(logicalCh.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF));
@@ -805,6 +906,7 @@ public class MainActivity extends Activity implements GlEngine.Callback {
         evIdx = 0;
         zoom = 1f;
         tapRect = null;
+        aeAfLock = false;
         awbIdx = 0;
         lastFocus = -1f;
         buildVideoOptions();
@@ -872,7 +974,7 @@ public class MainActivity extends Activity implements GlEngine.Callback {
 
     private void pickEncoder() {
         Size s = vSizes.get(vSizeIdx);
-        int hevc = VideoGrader.maxBitrate(MediaFormat.MIMETYPE_VIDEO_HEVC, s.getWidth(), s.getHeight(), vFps);
+        int hevc = codecPref == 1 ? -1 : VideoGrader.maxBitrate(MediaFormat.MIMETYPE_VIDEO_HEVC, s.getWidth(), s.getHeight(), vFps);
         if (hevc > 0) {
             vMime = MediaFormat.MIMETYPE_VIDEO_HEVC;
             vMaxBitrate = hevc;
@@ -973,6 +1075,13 @@ public class MainActivity extends Activity implements GlEngine.Callback {
     }
 
     private void closeSessionOnly() {
+        if (extSession != null) {
+            try {
+                extSession.close();
+            } catch (Exception ignored) {
+            }
+            extSession = null;
+        }
         if (session != null) {
             try {
                 session.close();
@@ -1007,6 +1116,15 @@ public class MainActivity extends Activity implements GlEngine.Callback {
         try {
             if (isVideoMode()) {
                 bufSize = vSizes.get(vSizeIdx);
+            } else if (oemActive()) {
+                int ext = extFor(mode);
+                List<Size> pv = extChars.getExtensionSupportedSizes(ext, SurfaceTexture.class);
+                List<Size> js = extChars.getExtensionSupportedSizes(ext, ImageFormat.JPEG);
+                if (pv == null || pv.isEmpty() || js == null || js.isEmpty()) throw new IllegalStateException("no ext sizes");
+                Size jb = largest(js.toArray(new Size[0]));
+                bufSize = choosePreview(pv.toArray(new Size[0]), (float) jb.getWidth() / jb.getHeight(), 1440);
+                jpegReader = ImageReader.newInstance(jb.getWidth(), jb.getHeight(), ImageFormat.JPEG, 2);
+                jpegReader.setOnImageAvailableListener(this::onJpeg, bg);
             } else {
                 Size js = largest(streamMap.getOutputSizes(ImageFormat.JPEG));
                 bufSize = choosePreview(streamMap.getOutputSizes(SurfaceTexture.class),
@@ -1021,6 +1139,13 @@ public class MainActivity extends Activity implements GlEngine.Callback {
             }
         } catch (Exception e) {
             CrashLog.note("setup", e);
+            if (oemActive()) {
+                oemFailed = true;
+                showStatus("Phone engine nahi mila, PIJUSH engine use kar raha hoon", 3000);
+                refreshChips();
+                startSession();
+                return;
+            }
             showStatus("Setup error: " + e.getMessage(), 4000);
             return;
         }
@@ -1030,6 +1155,10 @@ public class MainActivity extends Activity implements GlEngine.Callback {
     }
 
     private void createSessionNow(final int gen) {
+        if (oemActive() && jpegReader != null && Build.VERSION.SDK_INT >= 31) {
+            createExtensionSession(gen);
+            return;
+        }
         try {
             CameraCaptureSession.StateCallback cb = new CameraCaptureSession.StateCallback() {
                 @Override
@@ -1076,6 +1205,46 @@ public class MainActivity extends Activity implements GlEngine.Callback {
         }
     }
 
+    private void createExtensionSession(final int gen) {
+        try {
+            List<OutputConfiguration> outs = new ArrayList<>();
+            outs.add(new OutputConfiguration(camSurface));
+            outs.add(new OutputConfiguration(jpegReader.getSurface()));
+            ExtensionSessionConfiguration cfg = new ExtensionSessionConfiguration(extFor(mode), outs, getMainExecutor(),
+                    new CameraExtensionSession.StateCallback() {
+                        @Override
+                        public void onConfigured(CameraExtensionSession s) {
+                            if (gen != sessGen || device == null) {
+                                try {
+                                    s.close();
+                                } catch (Exception ignored) {
+                                }
+                                return;
+                            }
+                            extSession = s;
+                            updateRepeating();
+                            showStatus("Phone ka " + (mode == MODE_NIGHT ? "NIGHT" : "HDR") + " engine ON", 1800);
+                        }
+
+                        @Override
+                        public void onConfigureFailed(CameraExtensionSession s) {
+                            if (gen != sessGen) return;
+                            oemFailed = true;
+                            CrashLog.note("extension session failed " + extFor(mode));
+                            showStatus("Phone engine nahi chala, PIJUSH engine use kar raha hoon", 3500);
+                            refreshChips();
+                            startSession();
+                        }
+                    });
+            device.createExtensionSession(cfg);
+        } catch (Throwable e) {
+            oemFailed = true;
+            CrashLog.note("ext session", e);
+            showStatus("Phone engine error, PIJUSH engine use kar raha hoon", 3500);
+            main.post(this::startSession);
+        }
+    }
+
     private OutputConfiguration outConfig(Surface s) {
         OutputConfiguration o = new OutputConfiguration(s);
         if (cur != null && cur.physId != null) o.setPhysicalCameraId(cur.physId);
@@ -1101,6 +1270,17 @@ public class MainActivity extends Activity implements GlEngine.Callback {
     }
 
     private void updateRepeating() {
+        if (extSession != null && device != null && camSurface != null) {
+            try {
+                CaptureRequest.Builder b = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+                b.addTarget(camSurface);
+                extSession.setRepeatingRequest(b.build(), getMainExecutor(), new CameraExtensionSession.ExtensionCaptureCallback() {
+                });
+            } catch (Exception e) {
+                CrashLog.note("ext repeating", e);
+            }
+            return;
+        }
         if (session == null || device == null || camSurface == null) return;
         try {
             CaptureRequest.Builder b = device.createCaptureRequest(
@@ -1136,17 +1316,22 @@ public class MainActivity extends Activity implements GlEngine.Callback {
             }
             activePhys = ph;
             long now = SystemClock.uptimeMillis();
-            if (now - lastInfoMs < 200) return;
+            if (now - lastInfoMs < 250) return;
             lastInfoMs = now;
             StringBuilder sb = new StringBuilder();
-            if (i != null) sb.append("ISO ").append(i).append("   ");
-            if (e != null) sb.append(fmtShutter(e)).append("   ");
-            if (ap != null) sb.append(String.format(Locale.US, "f/%.1f   ", ap));
-            if (fd != null) sb.append(fmtDist(fd));
-            if (ph != null) sb.append("   lens ").append(ph);
-            if (mode == MODE_CINEMA && shutter180 && manualCapable()) sb.append("   180°").append(autoIso ? " A-ISO" : "");
+            if (ap != null) sb.append(String.format(Locale.US, "f/%.2g", ap));
+            if (ph != null) sb.append("  ·  lens ").append(ph);
+            if (mode == MODE_CINEMA && shutter180 && manualCapable()) {
+                sb.append("  ·  ").append(fmtShutter(cineExposure())).append(" (")
+                        .append(Math.round(360.0 * cineExposure() * vFps / 1e9)).append("°)");
+            }
+            String nd = ndNote;
+            if (nd != null) sb.append("  ·  ").append(nd);
             final String txt = sb.toString();
-            main.post(() -> infoText.setText(txt));
+            main.post(() -> {
+                if (infoLine != null) infoLine.setText(txt);
+                updateHudValues();
+            });
         }
     };
 
@@ -1156,7 +1341,7 @@ public class MainActivity extends Activity implements GlEngine.Callback {
         boolean cine180 = video && mode == MODE_CINEMA && shutter180 && manualCapable();
         if (cine180) {
             long fd = 1_000_000_000L / vFps;
-            long exp = Math.max(expRange.getLower(), Math.min(fd, fd / 2));
+            long exp = cineExposure();
             b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF);
             b.set(CaptureRequest.SENSOR_SENSITIVITY, isoRange.clamp(autoIso ? cineIso : iso));
             b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exp);
@@ -1177,6 +1362,11 @@ public class MainActivity extends Activity implements GlEngine.Callback {
             b.set(CaptureRequest.SENSOR_FRAME_DURATION, frame);
         } else {
             b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON);
+            b.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, flicker == FLICKER_50
+                    ? CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_50HZ
+                    : flicker == FLICKER_60 ? CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_60HZ
+                    : CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_AUTO);
+            if (aeAfLock) b.set(CaptureRequest.CONTROL_AE_LOCK, true);
             if (evRange != null) b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evIdx);
             if (video) b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRangeFor(vFps));
             if (tapRect != null && maxAeRegions > 0) {
@@ -1211,10 +1401,31 @@ public class MainActivity extends Activity implements GlEngine.Callback {
         }
     }
 
+    /**
+     * Shutter for the CINE 180-degree rule that also does not flicker under mains lights:
+     * a whole number of light pulses (1/100 s in 50 Hz countries like India, 1/120 s at 60 Hz),
+     * as close to half the frame time as possible (24p / 25p -> 1/50, 30p -> 1/50, 60p -> 1/100).
+     */
+    private long cineExposure() {
+        long fd = 1_000_000_000L / Math.max(1, vFps);
+        long half = fd / 2;
+        long exp = half;
+        if (flicker != FLICKER_AUTO) {
+            long pulse = flicker == FLICKER_60 ? 8_333_333L : 10_000_000L;
+            long n = Math.max(1, Math.round((double) half / pulse));
+            while (n > 1 && n * pulse > fd) n--;
+            if (n * pulse <= fd) exp = n * pulse;
+        }
+        if (expRange != null) exp = Math.max(expRange.getLower(), Math.min(expRange.getUpper(), exp));
+        return exp;
+    }
+
     private void applyProfile(CaptureRequest.Builder b) {
         if (profile == PROF_STD) return;
         if (hasEdgeOff) b.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF);
-        b.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_FAST);
+        // FLAT LOG is for grading: keep real texture (MINIMAL), NATURAL keeps light, clean NR
+        b.set(CaptureRequest.NOISE_REDUCTION_MODE, profile == PROF_FLAT && hasNrMinimal
+                ? CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL : CameraMetadata.NOISE_REDUCTION_MODE_FAST);
         if (profile == PROF_FLAT && hasCurve) {
             b.set(CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE);
             b.set(CaptureRequest.TONEMAP_CURVE, logCurve());
@@ -1223,7 +1434,7 @@ public class MainActivity extends Activity implements GlEngine.Callback {
 
     /** Matches Grade.linearToLog exactly, so the PijushLog -> Normal LUT is an exact inverse. */
     private TonemapCurve logCurve() {
-        int n = Math.max(2, Math.min(64, maxCurvePts));
+        int n = Math.max(2, Math.min(101, maxCurvePts));
         float[] c = new float[n * 2];
         for (int i = 0; i < n; i++) {
             float x = (float) i / (n - 1);
@@ -1233,24 +1444,31 @@ public class MainActivity extends Activity implements GlEngine.Callback {
         return new TonemapCurve(c, c, c);
     }
 
-    /** Auto-ISO for the 180-degree shutter, driven by the GPU brightness meter. */
-    private void onMeter(float luma) {
-        if (!(mode == MODE_CINEMA && shutter180 && autoIso && manualCapable()) || session == null) return;
+    /** Auto-ISO for the 180-degree shutter, driven by the GPU brightness meter; tells how much ND is needed. */
+    private void onMeterLuma(float luma) {
+        if (!cineAutoIso() || session == null) {
+            ndNote = null;
+            return;
+        }
         float target = profile == PROF_FLAT ? 0.46f : 0.42f;
         float r = (float) Math.pow(target / Math.max(0.01f, luma), 2.2);
+        if (r < 0.8f && cineIso <= isoRange.getLower()) {
+            double stops = -Math.log(r) / Math.log(2);
+            ndNote = stops >= 0.5 ? String.format(Locale.US, "ND %.1f stop chahiye (ND%d)", stops,
+                    1 << Math.max(1, (int) Math.round(stops))) : null;
+        } else if (r > 1.25f && cineIso >= isoRange.getUpper()) {
+            ndNote = "light kam hai";
+        } else {
+            ndNote = null;
+        }
         if (Math.abs(Math.log(r)) < 0.1) return;
         float step = (float) Math.max(0.8, Math.min(1.25, Math.sqrt(r)));
         int ni = isoRange.clamp(Math.round(cineIso * step));
         if (ni == cineIso) {
             long now = SystemClock.uptimeMillis();
-            if (now - lastMeterWarn > 6000) {
-                if (r < 0.8f && cineIso <= isoRange.getLower()) {
-                    lastMeterWarn = now;
-                    showStatus("Bahut roshni: ND filter lagao (180° shutter ke liye)", 3000);
-                } else if (r > 1.25f && cineIso >= isoRange.getUpper()) {
-                    lastMeterWarn = now;
-                    showStatus("Kam roshni: 180° OFF karo ya light badhao", 3000);
-                }
+            if (now - lastMeterWarn > 15000 && r > 1.25f && cineIso >= isoRange.getUpper()) {
+                lastMeterWarn = now;
+                showStatus("Kam roshni: settings me 180° OFF karo ya light badhao", 3000);
             }
             return;
         }
@@ -1304,11 +1522,25 @@ public class MainActivity extends Activity implements GlEngine.Callback {
         return best != null ? best : sizes[0];
     }
 
+    /** Preview right under the top bar (like the stock camera); 16:9 video is centred if it doesn't fit. */
     private void layoutPreview() {
         int vw = root.getWidth() > 0 ? root.getWidth() : getResources().getDisplayMetrics().widthPixels;
+        int rh = root.getHeight() > 0 ? root.getHeight() : getResources().getDisplayMetrics().heightPixels;
         int vh = Math.round(vw * (float) bufSize.getWidth() / bufSize.getHeight());
-        textureView.setLayoutParams(new FrameLayout.LayoutParams(vw, vh, Gravity.CENTER));
-        overlay.setLayoutParams(new FrameLayout.LayoutParams(vw, vh, Gravity.CENTER));
+        int top = Math.max(0, Math.min(insetTop + dp(56), (rh - vh) / 2));
+        previewTop = top;
+        FrameLayout.LayoutParams a = new FrameLayout.LayoutParams(vw, vh, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        a.topMargin = top;
+        textureView.setLayoutParams(a);
+        FrameLayout.LayoutParams b = new FrameLayout.LayoutParams(vw, vh, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        b.topMargin = top;
+        overlay.setLayoutParams(b);
+        if (histView != null) {
+            FrameLayout.LayoutParams hl = new FrameLayout.LayoutParams(dp(96), dp(50), Gravity.TOP | Gravity.START);
+            hl.topMargin = top + dp(10);
+            hl.leftMargin = dp(12);
+            histView.setLayoutParams(hl);
+        }
     }
 
     private int captureOrientation() {
@@ -1330,6 +1562,56 @@ public class MainActivity extends Activity implements GlEngine.Callback {
         } catch (Exception ignored) {
         }
         return null;
+    }
+
+    // ======================================================================== PHONE ENGINE (Camera2 Extensions)
+    private void takeOemShot() {
+        if (extSession == null || device == null || jpegReader == null) {
+            showStatus("Phone engine abhi ready nahi", 1500);
+            return;
+        }
+        if (pending != null) {
+            showStatus("Pichhli photo save ho rahi hai…", 1200);
+            return;
+        }
+        try {
+            CaptureRequest.Builder b = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
+            b.addTarget(jpegReader.getSurface());
+            int o = captureOrientation();
+            b.set(CaptureRequest.JPEG_ORIENTATION, o);
+            b.set(CaptureRequest.JPEG_QUALITY, (byte) 97);
+            final Shot s = new Shot();
+            s.wantJpeg = true;
+            s.orient = o;
+            s.chars = ch;
+            s.lut = lut;
+            s.grain = grain;
+            s.vignette = vignette;
+            s.denoise = photoDenoise;
+            s.sharpen = photoSharpen;
+            s.base = "PC_" + new SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(new Date())
+                    + (mode == MODE_NIGHT ? "_NIGHT_OEM" : "_HDR_OEM");
+            pending = s;
+            extSession.capture(b.build(), getMainExecutor(), new CameraExtensionSession.ExtensionCaptureCallback() {
+                @Override
+                public void onCaptureFailed(CameraExtensionSession session, CaptureRequest request) {
+                    if (pending == s) pending = null;
+                    showStatus("Phone engine capture fail", 2500);
+                }
+            });
+            overlay.flash();
+            showStatus((mode == MODE_NIGHT ? "NIGHT" : "HDR") + " (phone engine): hilao mat…", 2500);
+            main.postDelayed(() -> {
+                if (pending == s) {
+                    pending = null;
+                    showStatus("Photo timeout, dobara try karo", 2500);
+                }
+            }, 25000);
+        } catch (Exception e) {
+            pending = null;
+            CrashLog.note("oem capture", e);
+            showStatus("Capture error: " + e.getMessage(), 3000);
+        }
     }
 
     // ======================================================================== PHOTO (JPG + DNG)
@@ -1609,11 +1891,6 @@ public class MainActivity extends Activity implements GlEngine.Callback {
         }
     }
 
-    private void setLast(Uri u, String mime) {
-        lastUri = u;
-        lastMime = mime;
-    }
-
     // ======================================================================== HDR+ / NIGHT (RAW burst)
     private void takeBurst() {
         final boolean night = mode == MODE_NIGHT;
@@ -1628,8 +1905,15 @@ public class MainActivity extends Activity implements GlEngine.Callback {
             takePhoto();
             return;
         }
-        int n = night ? 8 : 6;
-        if (Runtime.getRuntime().maxMemory() < 420L * 1024 * 1024) n = Math.min(n, 4);
+        int n = night ? nightFrames : hdrFrames;
+        // every RAW frame is copied (2 bytes/pixel) and may wait for the merge: keep it inside the heap
+        long frameBytes = 2L * rawReader.getWidth() * rawReader.getHeight();
+        long room = Runtime.getRuntime().maxMemory() - 220L * 1024 * 1024;
+        int memCap = (int) Math.max(3, Math.min(15, room / Math.max(1, frameBytes)));
+        if (n > memCap) {
+            n = memCap;
+            showStatus("Memory ke hisaab se " + n + " frames", 1500);
+        }
         long exp;
         int is;
         if (manualExp) {
@@ -1642,8 +1926,10 @@ public class MainActivity extends Activity implements GlEngine.Callback {
             exp = Math.max(exp, expRange.getLower());
             is = isoRange.clamp((int) Math.round(prod / exp));
         } else {
-            exp = Math.max(expRange.getLower(), lastExp / 2); // -1 EV: keep the sky / highlights
-            is = isoRange.clamp(lastIso);
+            // -1.3 EV: protect the sky / highlights; exposure fusion lifts the shadows back
+            double want = lastExp / 2.46;
+            exp = Math.max(expRange.getLower(), (long) want);
+            is = isoRange.clamp((int) Math.round(lastIso * want / exp));
         }
         try {
             List<CaptureRequest> reqs = new ArrayList<>();
@@ -1865,9 +2151,13 @@ public class MainActivity extends Activity implements GlEngine.Callback {
                     p.shadingCols = cols;
                 }
             }
-            p.key = job.night ? 0.24f : 0.26f;   // +0.5 EV vs v2.2: it was too dark and flat
+            p.key = job.night ? 0.24f : 0.26f;
             p.maxGain = job.night ? 32f : 16f;
             p.localTone = job.night ? 0.65f : 0.55f;
+            // HDR+-style exposure fusion: develop at several virtual exposures, keep the best-exposed parts
+            p.fusion = true;
+            p.fusionEvs = job.night ? new float[]{0f, 1.2f, 2.4f} : new float[]{0f, 1.5f, 3f};
+            p.contrast = job.night ? 1.05f : 1.1f;
             p.lut = null; // the look is applied on the GPU below, together with denoise + sharpen
             final Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
             RawPipeline.render(merged, p, (y, argb, rows) -> bmp.setPixels(argb, 0, w, 0, y, w, rows));
@@ -1921,26 +2211,52 @@ public class MainActivity extends Activity implements GlEngine.Callback {
             abortRecorder();
             return;
         }
-        boolean landscape = deviceOrient == 90 || deviceOrient == 270;
-        engine.setBars(mode == MODE_CINEMA && barsOn && bake && landscape ? BARS_239 : 0f);
-        if (!engine.setEncoder(recorder.inputSurface())) {
+        if (!engine.setEncoder(recorder.inputSurface(), encSize.getWidth(), encSize.getHeight())) {
             showStatus("Video encoder se GPU connect nahi hua", 4000);
             abortRecorder();
             return;
         }
         if (!recorder.hasAudio() && hasPerm(Manifest.permission.RECORD_AUDIO)) {
-            showStatus("Mic nahi mila, video bina awaaz record ho raha hai", 2500);
+            recNote = "Mic nahi mila, video bina awaaz record ho raha hai";
+        } else if (recNote == null && mode == MODE_CINEMA && CROP_RATIOS[cropIdx] > 0f
+                && (deviceOrient == 0 || deviceOrient == 180)) {
+            recNote = "Phone ko tedha (landscape) pakdo: cinema frame tab chauda banega";
         }
         recording = true;
         recStart = SystemClock.elapsedRealtime();
+        if (recNote != null) showStatus(recNote, 3000); // shown as a toast while recording
         updateRepeating();
         refreshChips();
         tickTimer();
     }
 
-    private void setupRecorder() throws Exception {
+    private Size encSize = new Size(1920, 1080);
+    private String recNote;
+
+    /** Size the encoder records: the full camera frame, or its centre band for a cinema crop. */
+    private Size encoderSize() {
         Size vs = vSizes.get(vSizeIdx);
-        String suffix = mode == MODE_CINEMA ? "_CINE" : "";
+        float ratio = mode == MODE_CINEMA ? CROP_RATIOS[cropIdx] : 0f;
+        if (ratio <= 0f) return vs;
+        int w = vs.getWidth();
+        int h = Math.round(w / ratio / 16f) * 16;
+        if (h >= vs.getHeight()) return vs;
+        if (VideoGrader.maxBitrate(vMime, w, h, vFps) > 0) return new Size(w, h);
+        for (int d = 16; d <= 64; d += 16) {  // some encoders want other heights
+            if (VideoGrader.maxBitrate(vMime, w, h + d, vFps) > 0 && h + d < vs.getHeight()) return new Size(w, h + d);
+            if (VideoGrader.maxBitrate(vMime, w, h - d, vFps) > 0) return new Size(w, h - d);
+        }
+        return vs;
+    }
+
+    private void setupRecorder() throws Exception {
+        Size vs = encoderSize();
+        encSize = vs;
+        recNote = null;
+        if (mode == MODE_CINEMA && CROP_RATIOS[cropIdx] > 0f && vs.equals(vSizes.get(vSizeIdx))) {
+            recNote = "Encoder ye crop size nahi le raha, 16:9 record ho raha hai";
+        }
+        String suffix = mode == MODE_CINEMA ? "_CINE" + (CROP_RATIOS[cropIdx] > 0f ? "_" + CROP_NAMES[cropIdx].replace(":1", "").replace(".", "") : "") : "";
         if (profile == PROF_FLAT && !bake) suffix += "_LOG";
         String name = "PC_" + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date()) + suffix + ".mp4";
         vUri = insertMedia(MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), name, "video/mp4");
@@ -1953,7 +2269,7 @@ public class MainActivity extends Activity implements GlEngine.Callback {
     private void stopRecording() {
         if (!recording) return;
         recording = false;
-        if (engine != null) engine.setEncoder(null); // GPU stops feeding the encoder first
+        if (engine != null) engine.setEncoder(null, 0, 0); // GPU stops feeding the encoder first
         boolean ok = recorder != null && recorder.stop();
         recorder = null;
         Uri saved = vUri;
@@ -1970,7 +2286,7 @@ public class MainActivity extends Activity implements GlEngine.Callback {
     }
 
     private void abortRecorder() {
-        if (engine != null) engine.setEncoder(null);
+        if (engine != null) engine.setEncoder(null, 0, 0);
         if (recorder != null) {
             recorder.abort();
             recorder = null;
@@ -1999,19 +2315,17 @@ public class MainActivity extends Activity implements GlEngine.Callback {
         }
     }
 
-    private void tickTimer() {
-        if (!recording || recStart == 0) return;
-        long s = (SystemClock.elapsedRealtime() - recStart) / 1000;
-        statusText.setText(String.format(Locale.US, "● REC  %02d:%02d", s / 60, s % 60));
-        statusText.setVisibility(View.VISIBLE);
-        statusText.setTag(null);
-        main.postDelayed(this::tickTimer, 500);
-    }
-
     // ======================================================================== tap to focus
-    private void onTap(float x, float y, int vw, int vh) {
-        if (device == null || session == null || activeArray == null || vw == 0 || vh == 0) return;
-        if (maxAfRegions == 0 && maxAeRegions == 0) return;
+    private void onTap(float x, float y, int vw, int vh, boolean lock) {
+        if (device == null || activeArray == null || vw == 0 || vh == 0) return;
+        if (extSession != null || session == null) {
+            overlay.showFocus(x, y, false);
+            return;
+        }
+        if (maxAfRegions == 0 && maxAeRegions == 0) {
+            overlay.showFocus(x, y, false);
+            return;
+        }
         float nx = x / vw, ny = y / vh;
         if (cur.facing == CameraCharacteristics.LENS_FACING_FRONT) nx = 1f - nx;
         float sx, sy;
@@ -2039,7 +2353,12 @@ public class MainActivity extends Activity implements GlEngine.Callback {
         int top = Math.max(0, Math.min(h - 2 * half, cy - half));
         tapRect = new MeteringRectangle(left, top, 2 * half, 2 * half, MeteringRectangle.METERING_WEIGHT_MAX - 1);
         manualFocus = false;
-        overlay.showFocus(x, y);
+        aeAfLock = lock;
+        if (lock) {
+            overlay.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+            evIdx = 0;
+        }
+        overlay.showFocus(x, y, lock);
         refreshParamUi();
         updateRepeating();
         if (hasAf && maxAfRegions > 0) {
@@ -2058,40 +2377,137 @@ public class MainActivity extends Activity implements GlEngine.Callback {
     }
 
     // ======================================================================== UI actions
+    private static final String[] PROF_SHORT = {"STD", "NATURAL", "LOG"};
+    private static final int[] ISO_STOPS = {25, 32, 40, 50, 64, 80, 100, 125, 160, 200, 250, 320, 400, 500, 640, 800,
+            1000, 1250, 1600, 2000, 2500, 3200, 4000, 5000, 6400, 8000, 10000, 12800, 16000, 20000, 25600, 32000, 51200};
+    private static final double[] SHUTTER_STOPS = {1 / 16000.0, 1 / 12800.0, 1 / 10000.0, 1 / 8000.0, 1 / 6400.0,
+            1 / 5000.0, 1 / 4000.0, 1 / 3200.0, 1 / 2500.0, 1 / 2000.0, 1 / 1600.0, 1 / 1250.0, 1 / 1000.0, 1 / 800.0,
+            1 / 640.0, 1 / 500.0, 1 / 400.0, 1 / 320.0, 1 / 250.0, 1 / 200.0, 1 / 160.0, 1 / 125.0, 1 / 100.0, 1 / 80.0,
+            1 / 60.0, 1 / 50.0, 1 / 48.0, 1 / 40.0, 1 / 30.0, 1 / 25.0, 1 / 20.0, 1 / 15.0, 1 / 13.0, 1 / 10.0, 1 / 8.0,
+            1 / 6.0, 1 / 5.0, 1 / 4.0, 0.3, 0.4, 0.5, 0.6, 0.8, 1, 1.3, 1.6, 2, 2.5, 3.2, 4, 5, 6, 8, 10, 13, 15, 20, 25, 30};
+    private static final int[] TIMERS = {0, 3, 10};
+
     private void onShutter() {
+        if (countdown > 0) {
+            cancelCountdown();
+            showStatus("Timer cancel", 1000);
+            refreshShutter();
+            return;
+        }
         if (isVideoMode()) {
             if (recording) stopRecording();
             else startRecording();
-        } else if (isBurstMode()) {
-            takeBurst();
+        } else if (timerSec > 0) {
+            startCountdown(timerSec);
+        } else {
+            capture();
+        }
+        refreshShutter();
+    }
+
+    private void capture() {
+        shutter.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+        if (isBurstMode()) {
+            if (oemActive()) takeOemShot();
+            else takeBurst();
         } else {
             takePhoto();
         }
         refreshShutter();
     }
 
+    private final Runnable countdownTick = new Runnable() {
+        @Override
+        public void run() {
+            if (countdown <= 0) return;
+            countdown--;
+            if (countdown == 0) {
+                statusText.setTag(null);
+                statusText.setVisibility(View.GONE);
+                capture();
+                return;
+            }
+            statusBg.setColor(0xAA000000);
+            statusText.setText("  " + countdown + "  ");
+            statusText.setVisibility(View.VISIBLE);
+            statusText.setTag(this);
+            shutter.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            main.postDelayed(this, 1000);
+        }
+    };
+
+    private void startCountdown(int sec) {
+        main.removeCallbacks(countdownTick);
+        countdown = sec + 1;
+        countdownTick.run();
+    }
+
+    private void cancelCountdown() {
+        countdown = 0;
+        main.removeCallbacks(countdownTick);
+        if (statusText != null && statusText.getTag() == countdownTick) {
+            statusText.setTag(null);
+            statusText.setVisibility(View.GONE);
+        }
+    }
+
     private void refreshShutter() {
-        shutter.setState(isVideoMode(), recording, burst != null);
+        shutter.setState(isVideoMode(), recording, burst != null || countdown > 0);
     }
 
     private void setMode(int m) {
-        if (recording || m == mode) return;
-        if (burst != null) {
-            showStatus("Pehle processing khatam hone do…", 1500);
+        if (m < 0 || m >= MODE_NAMES.length) return;
+        if (recording || m == mode) {
+            modeRail.select(mode, true);
             return;
         }
+        if (burst != null) {
+            showStatus("Pehle processing khatam hone do…", 1500);
+            modeRail.select(mode, true);
+            return;
+        }
+        cancelCountdown();
         boolean wasVideo = isVideoMode();
+        boolean wasOem = oemActive();
         mode = m;
+        if (!isProControls()) {
+            // auto modes: the camera decides exposure and focus
+            manualExp = false;
+            manualFocus = false;
+        }
         if (mode == MODE_CINEMA) {
             boolean first = !prefs.getBoolean("cineInit", false);
             enterCinemaDefaults(first);
             if (first) prefs.edit().putBoolean("cineInit", true).apply();
         }
+        selParam = -1;
+        modeRail.select(mode, true);
         applyGrade();
         refreshChips();
         refreshParamUi();
-        if (wasVideo != isVideoMode() || isVideoMode()) startSession();
+        if (wasVideo != isVideoMode() || isVideoMode() || wasOem != oemActive()) startSession();
         else updateRepeating();
+    }
+
+    private void flipCamera() {
+        if (recording || cams.isEmpty()) return;
+        boolean front = cur != null && cur.facing == CameraCharacteristics.LENS_FACING_FRONT;
+        int target = -1;
+        for (int i = 0; i < cams.size(); i++) {
+            CamInfo c = cams.get(i);
+            boolean isFront = c.facing == CameraCharacteristics.LENS_FACING_FRONT;
+            if (front && !isFront && c.physId == null && (target < 0 || "0".equals(c.openId))) target = i;
+            if (!front && isFront && target < 0) target = i;
+        }
+        if (target < 0 || target == camIdx) {
+            showStatus("Dusra camera nahi mila", 1500);
+            return;
+        }
+        camIdx = target;
+        oemFailed = false;
+        flipBtn.animate().rotationBy(180).setDuration(250).start();
+        closeCamera();
+        openCamera();
     }
 
     private void showLensPicker() {
@@ -2107,6 +2523,7 @@ public class MainActivity extends Activity implements GlEngine.Callback {
                     d.dismiss();
                     if (which == camIdx) return;
                     camIdx = which;
+                    oemFailed = false;
                     closeCamera();
                     openCamera();
                 })
@@ -2114,83 +2531,404 @@ public class MainActivity extends Activity implements GlEngine.Callback {
                 .show();
     }
 
-    private void onParamChip(int p) {
+    // ---------------------------------------------------------------- quick chips (top bar)
+    private int nextTimer() {
+        for (int i = 0; i < TIMERS.length; i++) if (TIMERS[i] == timerSec) return TIMERS[(i + 1) % TIMERS.length];
+        return 0;
+    }
+
+    private void onQuick(int i) {
+        if (recording) return;
+        if (mode == MODE_PHOTO || mode == MODE_PRO) {
+            if (i == 0) {
+                if (cur == null || !cur.raw) {
+                    showStatus("Is lens pe RAW nahi hai", 1500);
+                    return;
+                }
+                fmt = (fmt + 1) % 3;
+            } else {
+                timerSec = nextTimer();
+            }
+        } else if (isBurstMode()) {
+            if (i == 0) {
+                useOem = !useOem;
+                oemFailed = false;
+                showStatus(useOem ? "Phone (Nothing) ka engine" : "PIJUSH engine: RAW frames merge + apna processing", 2000);
+                refreshChips();
+                refreshParamUi();
+                startSession();
+                return;
+            } else if (i == 1) {
+                int[] opts = mode == MODE_NIGHT ? NIGHT_FRAMES : HDR_FRAMES;
+                int curN = mode == MODE_NIGHT ? nightFrames : hdrFrames;
+                int k = 0;
+                for (int j = 0; j < opts.length; j++) if (opts[j] == curN) k = (j + 1) % opts.length;
+                if (mode == MODE_NIGHT) nightFrames = opts[k];
+                else hdrFrames = opts[k];
+            } else {
+                timerSec = nextTimer();
+            }
+        } else if (mode == MODE_CINEMA) {
+            if (i == 0) cropIdx = (cropIdx + 1) % CROP_RATIOS.length;
+            else if (i == 1) cycleRes();
+            else cycleFps();
+        } else {
+            if (i == 0) cycleRes();
+            else if (i == 1) cycleFps();
+            else cycleProfile();
+        }
+        refreshChips();
+    }
+
+    private void cycleRes() {
+        if (vSizes.isEmpty()) return;
+        setRes((vSizeIdx + 1) % vSizes.size());
+    }
+
+    private void setRes(int i) {
+        vSizeIdx = i;
+        buildFpsList();
+        if (mode == MODE_CINEMA && vFpsList.contains(24)) {
+            vFps = 24;
+            pickEncoder();
+        }
+        refreshChips();
+        if (isVideoMode()) startSession();
+    }
+
+    private void cycleFps() {
+        if (vFpsList.isEmpty()) return;
+        int i = vFpsList.indexOf(vFps);
+        setFps(vFpsList.get((i + 1) % vFpsList.size()));
+    }
+
+    private void setFps(int f) {
+        vFps = f;
+        pickEncoder();
+        refreshChips();
+        refreshParamUi();
+        updateRepeating();
+    }
+
+    private void cycleProfile() {
+        profile = (profile + 1) % 3;
+        applyGrade();
+        updateRepeating();
+    }
+
+    private void refreshChips() {
+        boolean cine = mode == MODE_CINEMA;
+        String[] q = new String[3];
+        String timer = timerSec > 0 ? "TIMER " + timerSec + "s" : "TIMER OFF";
+        if (mode == MODE_PHOTO || mode == MODE_PRO) {
+            q[0] = cur != null && !cur.raw ? "JPG" : fmt == FMT_RAW_JPG ? "RAW+JPG" : fmt == FMT_JPG ? "JPG" : "RAW";
+            q[1] = timer;
+        } else if (isBurstMode()) {
+            if (oemAvailable(mode)) q[0] = oemActive() ? "ENGINE: PHONE" : "ENGINE: PIJUSH";
+            if (!oemActive()) q[1] = (mode == MODE_NIGHT ? nightFrames : hdrFrames) + " FRAMES";
+            q[2] = timer;
+        } else {
+            Size s = vSizes.isEmpty() ? null : vSizes.get(vSizeIdx);
+            String res = s == null ? "-" : s.getHeight() >= 2160 ? "4K" : s.getHeight() + "p";
+            if (cine) {
+                q[0] = CROP_NAMES[cropIdx];
+                q[1] = res;
+                q[2] = vFps + " FPS";
+            } else {
+                q[0] = res;
+                q[1] = vFps + " FPS";
+                q[2] = PROF_SHORT[profile];
+            }
+        }
+        for (int i = 0; i < quick.length; i++) {
+            quick[i].setVisibility(q[i] == null ? View.GONE : View.VISIBLE);
+            if (q[i] != null) quick[i].setText(q[i]);
+            quick[i].setAlpha(recording ? 0.35f : 1f);
+        }
+        setChipOn(quick[0], (cine && CROP_RATIOS[cropIdx] > 0f) || oemActive());
+        setChipOn(quick[1], false);
+        setChipOn(quick[2], !cine && isVideoMode() && profile == PROF_FLAT);
+        overlay.setGrid(gridOn);
+        overlay.setMatte(cine ? CROP_RATIOS[cropIdx] : 0f);
+        overlay.setLevel(levelOn);
+        histView.setVisibility(histOn ? View.VISIBLE : View.GONE);
+        modeRail.setRailEnabled(!recording);
+        gearBtn.setAlpha(recording ? 0.35f : 1f);
+        lookBtn.setOn(!"natural".equals(grade.lookId));
+        flipBtn.setAlpha(recording ? 0.35f : 1f);
+        thumb.setAlpha(recording ? 0.35f : 1f);
+        infoLine.setVisibility(isVideoMode() || isProControls() ? View.VISIBLE : View.INVISIBLE);
+        refreshShutter();
+        if (!recording && statusText.getTag() == null) statusText.setVisibility(View.GONE);
+    }
+
+    // ---------------------------------------------------------------- HUD + dials
+    private boolean paramAvailable(int p) {
+        if (cur == null || oemActive()) return false;
+        boolean pro = isProControls();
+        boolean cine180 = mode == MODE_CINEMA && shutter180 && manualCapable();
+        switch (p) {
+            case P_ISO:
+            case P_SHUT:
+                return pro && manualCapable();
+            case P_FOCUS:
+                return pro && minFocus > 0;
+            case P_WB:
+                return awbModes.length > 1;
+            case P_EV:
+                return evRange != null && evRange.getUpper() > evRange.getLower() && !(pro && manualExp) && !cine180;
+            default:
+                return false;
+        }
+    }
+
+    private boolean isAuto(int p) {
+        boolean cine180 = mode == MODE_CINEMA && shutter180 && manualCapable();
+        switch (p) {
+            case P_ISO:
+                return cine180 ? autoIso : !manualExp;
+            case P_SHUT:
+                return !cine180 && !manualExp;
+            case P_WB:
+                return awbIdx == 0;
+            case P_FOCUS:
+                return !manualFocus;
+            case P_EV:
+                return evIdx == 0;
+            default:
+                return true;
+        }
+    }
+
+    private String hudText(int p) {
+        boolean cine180 = mode == MODE_CINEMA && shutter180 && manualCapable();
+        switch (p) {
+            case P_ISO:
+                return String.valueOf(cine180 ? (autoIso ? cineIso : iso) : (manualExp ? iso : lastIso));
+            case P_SHUT:
+                if (cine180) return fmtShutter(cineExposure());
+                if (expRange == null || !manualExp) return fmtShutter(lastExp);
+                return fmtShutter(Math.min(expNs, expMaxUsable()));
+            case P_WB:
+                return wbName(awbModes[Math.min(awbIdx, awbModes.length - 1)]);
+            case P_FOCUS:
+                if (manualFocus) return fmtDist(focusDist);
+                return aeAfLock ? "LOCK" : tapRect != null ? "TAP" : "AF";
+            case P_EV:
+                return fmtEv(evIdx * evStep);
+            default:
+                return "";
+        }
+    }
+
+    private static String fmtEv(float v) {
+        if (Math.abs(v) < 0.01f) return "0";
+        return String.format(Locale.US, "%+.1f", v);
+    }
+
+    private void updateHudValues() {
+        if (hudValue[0] == null) return;
+        for (int p = 0; p < hudValue.length; p++) {
+            boolean auto = isAuto(p);
+            hudValue[p].setText(hudText(p));
+            hudValue[p].setTextColor(auto ? Color.WHITE : ACCENT);
+            hudLabel[p].setText(auto && p != P_EV ? P_NAMES[p] + " · A" : P_NAMES[p]);
+        }
+        hudItem[P_EV].setVisibility(paramAvailable(P_EV) ? View.VISIBLE : View.GONE);
+        if (selParam >= 0) updateDialAuto();
+    }
+
+    private void onHud(int p) {
+        if (p == P_SHUT && mode == MODE_CINEMA && shutter180 && manualCapable()) {
+            showStatus("CINE: shutter 180° rule pe locked (" + fmtShutter(cineExposure())
+                    + ", flicker-safe). Settings me 180° OFF kar sakte ho.", 3500);
+            return;
+        }
+        hud.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
         selParam = selParam == p ? -1 : p;
         refreshParamUi();
     }
 
-    private void onSlider(int progress) {
-        float t = progress / 1000f;
+    private void refreshParamUi() {
+        if (hud == null) return;
+        if (selParam >= 0 && !paramAvailable(selParam)) selParam = -1;
+        boolean any = false;
+        for (int i = 0; i < hudItem.length; i++) {
+            boolean a = paramAvailable(i);
+            hudItem[i].setVisibility(a ? View.VISIBLE : View.GONE);
+            ((GradientDrawable) hudItem[i].getBackground()).setColor(i == selParam ? 0x40FFFFFF : 0x00000000);
+            any |= a;
+        }
+        hud.setVisibility(any ? View.VISIBLE : View.INVISIBLE);
+        if (selParam < 0) {
+            dialPanel.setVisibility(View.GONE);
+            zoomPills.setVisibility(zoomRange != null && zoomPills.getChildCount() > 0 ? View.VISIBLE : View.GONE);
+        } else {
+            buildDial(selParam);
+            dialPanel.setVisibility(View.VISIBLE);
+            zoomPills.setVisibility(View.GONE);
+        }
+        updateHudValues();
+    }
+
+    private void buildDial(int p) {
+        List<Double> vals = new ArrayList<>();
+        List<String> labels = new ArrayList<>();
+        int every = 3;
+        double curVal = 0;
+        boolean logScale = false;
+        boolean cine180 = mode == MODE_CINEMA && shutter180 && manualCapable();
+        switch (p) {
+            case P_ISO: {
+                logScale = true;
+                for (int v : ISO_STOPS) {
+                    if (v >= isoRange.getLower() * 0.97 && v <= isoRange.getUpper() * 1.03) {
+                        vals.add((double) isoRange.clamp(v));
+                        labels.add(String.valueOf(v));
+                    }
+                }
+                if (vals.isEmpty()) {
+                    vals.add((double) isoRange.getLower());
+                    labels.add(String.valueOf(isoRange.getLower()));
+                }
+                curVal = cine180 ? (autoIso ? cineIso : iso) : (manualExp ? iso : lastIso);
+                break;
+            }
+            case P_SHUT: {
+                logScale = true;
+                long max = expMaxUsable();
+                for (double sec : SHUTTER_STOPS) {
+                    long ns = Math.round(sec * 1e9);
+                    if (sec == 1 / 48.0 && !isVideoMode()) continue;
+                    if (ns >= expRange.getLower() && ns <= max) {
+                        vals.add((double) ns);
+                        labels.add(fmtShutter(ns));
+                    }
+                }
+                if (vals.isEmpty()) {
+                    vals.add((double) expRange.getLower());
+                    labels.add(fmtShutter(expRange.getLower()));
+                }
+                curVal = manualExp ? expNs : lastExp;
+                break;
+            }
+            case P_WB: {
+                for (int k = 0; k < awbModes.length; k++) {
+                    vals.add((double) k);
+                    labels.add(wbName(awbModes[k]));
+                }
+                every = 1;
+                curVal = awbIdx;
+                break;
+            }
+            case P_FOCUS: {
+                int n = 60;
+                for (int k = 0; k <= n; k++) {
+                    double d = minFocus * k / (double) n;
+                    vals.add(d);
+                    labels.add(fmtDist((float) d));
+                }
+                every = 10;
+                curVal = manualFocus ? focusDist : Math.max(0f, lastFocus);
+                break;
+            }
+            case P_EV: {
+                for (int k = evRange.getLower(); k <= evRange.getUpper(); k++) {
+                    vals.add((double) k);
+                    labels.add(fmtEv(k * evStep));
+                }
+                every = Math.max(1, Math.round(1f / evStep));
+                curVal = evIdx;
+                break;
+            }
+            default:
+                break;
+        }
+        dialValues = new double[vals.size()];
+        int best = 0;
+        double bd = Double.MAX_VALUE;
+        for (int i = 0; i < dialValues.length; i++) {
+            dialValues[i] = vals.get(i);
+            double d = logScale ? Math.abs(Math.log(Math.max(1e-9, dialValues[i])) - Math.log(Math.max(1e-9, curVal)))
+                    : Math.abs(dialValues[i] - curVal);
+            if (d < bd) {
+                bd = d;
+                best = i;
+            }
+        }
+        dial.setItems(labels.toArray(new String[0]), best, every);
+        dialTitle.setText(P_TITLES[p]);
+        updateDialAuto();
+    }
+
+    private void updateDialAuto() {
+        if (selParam < 0) return;
+        boolean auto = isAuto(selParam);
+        setChipOn(dialAuto, auto);
+        boolean live = selParam == P_ISO || selParam == P_SHUT || selParam == P_FOCUS;
+        dial.setAutoText(auto && live ? "AUTO  " + hudText(selParam) : null);
+    }
+
+    private void onDialChange(int idx) {
+        if (selParam < 0 || idx < 0 || idx >= dialValues.length) return;
+        double v = dialValues[idx];
+        boolean cine180 = mode == MODE_CINEMA && shutter180 && manualCapable();
         switch (selParam) {
             case P_ISO:
-                if (isoRange == null) return;
-                if (mode == MODE_CINEMA && shutter180) {
+                if (cine180) {
                     autoIso = false;
-                    iso = isoRange.clamp((int) Math.round(logLerp(isoRange.getLower(), isoRange.getUpper(), t)));
+                    iso = isoRange.clamp((int) Math.round(v));
                     pushEngineOptions();
                     break;
                 }
                 if (!manualExp) expNs = clampExp(lastExp);
                 manualExp = true;
-                iso = isoRange.clamp((int) Math.round(logLerp(isoRange.getLower(), isoRange.getUpper(), t)));
+                iso = isoRange.clamp((int) Math.round(v));
                 break;
             case P_SHUT:
-                if (expRange == null) return;
-                if (mode == MODE_CINEMA && shutter180) {
-                    showStatus("CINEMA me shutter 180° pe locked hai (top me 180° OFF karo)", 2500);
-                    return;
-                }
                 if (!manualExp && isoRange != null) iso = isoRange.clamp(lastIso);
                 manualExp = true;
-                expNs = (long) logLerp(expRange.getLower(), expMaxUsable(), t);
+                expNs = clampExp(Math.round(v));
+                break;
+            case P_WB:
+                awbIdx = (int) Math.round(v);
                 break;
             case P_FOCUS:
                 manualFocus = true;
                 tapRect = null;
-                focusDist = t * minFocus;
-                break;
-            case P_WB:
-                awbIdx = Math.max(0, Math.min(awbModes.length - 1, progress));
+                aeAfLock = false;
+                overlay.clearLock();
+                focusDist = (float) v;
                 break;
             case P_EV:
-                if (evRange == null) return;
-                evIdx = evRange.getLower() + progress;
-                break;
-            case P_ZOOM:
-                if (zoomRange == null) return;
-                zoom = (float) logLerp(zoomRange.getLower(), zoomRange.getUpper(), t);
-                highlightZoom();
+                evIdx = (int) Math.round(v);
                 break;
             default:
                 return;
         }
-        updateParamLabels();
+        updateHudValues();
         updateRepeating();
     }
 
-    private void onAuto() {
+    private void onDialAuto() {
         switch (selParam) {
             case P_ISO:
             case P_SHUT:
                 manualExp = false;
-                if (mode == MODE_CINEMA) {
-                    autoIso = true;
-                    pushEngineOptions();
-                }
+                if (mode == MODE_CINEMA) autoIso = true;
+                pushEngineOptions();
                 break;
             case P_FOCUS:
                 manualFocus = false;
                 tapRect = null;
+                aeAfLock = false;
+                overlay.clearLock();
                 break;
             case P_WB:
                 awbIdx = 0;
                 break;
             case P_EV:
                 evIdx = 0;
-                break;
-            case P_ZOOM:
-                zoom = 1f;
-                highlightZoom();
                 break;
             default:
                 return;
@@ -2210,29 +2948,80 @@ public class MainActivity extends Activity implements GlEngine.Callback {
         return Math.max(expRange.getLower(), Math.min(expMaxUsable(), e));
     }
 
-    private static double logLerp(double a, double b, double t) {
-        a = Math.max(a, 1e-9);
-        b = Math.max(b, a * 1.0001);
-        return Math.exp(Math.log(a) + t * (Math.log(b) - Math.log(a)));
+    // ---------------------------------------------------------------- zoom
+    private final List<Float> zoomStops = new ArrayList<>();
+
+    private void buildZoomRow() {
+        zoomPills.removeAllViews();
+        zoomStops.clear();
+        if (zoomRange == null) {
+            zoomPills.setVisibility(View.GONE);
+            return;
+        }
+        float lo = zoomRange.getLower(), hi = zoomRange.getUpper();
+        if (lo < 0.95f) zoomStops.add(lo);
+        zoomStops.add(1f);
+        for (float z : new float[]{2f, 4f, 8f}) if (hi >= z - 0.01f) zoomStops.add(z);
+        for (float z : zoomStops) {
+            TextView t = new TextView(this);
+            t.setGravity(Gravity.CENTER);
+            t.setTypeface(Ui.COND_BOLD);
+            t.setTextColor(Color.WHITE);
+            GradientDrawable g = new GradientDrawable();
+            g.setShape(GradientDrawable.OVAL);
+            g.setColor(0x55000000);
+            t.setBackground(g);
+            t.setOnClickListener(v -> setZoom(z, true));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(40), dp(40));
+            lp.setMargins(dp(4), 0, dp(4), 0);
+            zoomPills.addView(t, lp);
+            t.setRotation(-deviceOrient);
+        }
+        zoomPills.setVisibility(selParam < 0 ? View.VISIBLE : View.GONE);
+        highlightZoom();
     }
 
-    private static double invLog(double v, double a, double b) {
-        a = Math.max(a, 1e-9);
-        b = Math.max(b, a * 1.0001);
-        v = Math.max(a, Math.min(b, v));
-        return (Math.log(v) - Math.log(a)) / (Math.log(b) - Math.log(a));
+    private void setZoom(float z, boolean fromPill) {
+        if (zoomRange == null) return;
+        zoom = zoomRange.clamp(z);
+        if (fromPill && Math.abs(z - 2f) < 0.01f && !prefs.getBoolean("zoomInfo", false)) {
+            prefs.edit().putBoolean("zoomInfo", true).apply();
+            showStatus("2x = 50MP sensor ka beech ka hissa (asli tele lens Nothing ne apps ke liye band rakha hai)", 5000);
+        }
+        highlightZoom();
+        updateRepeating();
+    }
+
+    private static String fmtZoom(float z) {
+        if (z < 1f) return String.format(Locale.US, ".%d", Math.round(z * 10));
+        if (Math.abs(z - Math.round(z)) < 0.05f) return String.valueOf(Math.round(z));
+        return String.format(Locale.US, "%.1f", z);
+    }
+
+    private void highlightZoom() {
+        for (int i = 0; i < zoomPills.getChildCount() && i < zoomStops.size(); i++) {
+            TextView t = (TextView) zoomPills.getChildAt(i);
+            float s0 = zoomStops.get(i);
+            float s1 = i + 1 < zoomStops.size() ? zoomStops.get(i + 1) : Float.MAX_VALUE;
+            boolean act = zoom >= s0 - 0.01f && zoom < s1 - 0.01f;
+            t.setText(act ? fmtZoom(zoom) + "×" : fmtZoom(s0));
+            t.setTextColor(act ? ACCENT : Color.WHITE);
+            t.setTextSize(act ? 12.5f : 11f);
+            ((GradientDrawable) t.getBackground()).setColor(act ? 0xAA000000 : 0x55000000);
+        }
     }
 
     // ---------------------------------------------------------------- labels
     private static String fmtShutter(long ns) {
-        if (ns >= 300_000_000L) return String.format(Locale.US, "%.1fs", ns / 1e9);
+        if (ns >= 300_000_000L) return String.format(Locale.US, "%.1f\"", ns / 1e9);
         return "1/" + Math.round(1e9 / ns);
     }
 
     private static String fmtDist(float diopters) {
         if (diopters <= 0.0001f) return "∞";
         float m = 1f / diopters;
-        return m >= 10 ? "∞" : String.format(Locale.US, "%.2fm", m);
+        if (m >= 10) return "∞";
+        return m >= 1 ? String.format(Locale.US, "%.1fm", m) : String.format(Locale.US, "%dcm", Math.round(m * 100));
     }
 
     private static String wbName(int m) {
@@ -2256,295 +3045,327 @@ public class MainActivity extends Activity implements GlEngine.Callback {
         }
     }
 
-    private String paramValue(int p) {
-        boolean cine = mode == MODE_CINEMA && shutter180 && manualCapable();
-        switch (p) {
-            case P_ISO:
-                if (cine) return autoIso ? "A" : String.valueOf(iso);
-                return manualExp ? String.valueOf(iso) : "A";
-            case P_SHUT:
-                if (cine) return "180°";
-                return manualExp ? fmtShutter(Math.min(expNs, expRange != null ? expMaxUsable() : expNs)) : "A";
-            case P_FOCUS:
-                return manualFocus ? fmtDist(focusDist) : (tapRect != null ? "TAP" : "AF");
-            case P_WB:
-                return wbName(awbModes[Math.min(awbIdx, awbModes.length - 1)]);
-            case P_EV:
-                return String.format(Locale.US, "%+.1f", evIdx * evStep);
-            case P_ZOOM:
-                return String.format(Locale.US, "%.1fx", zoom);
-            default:
-                return "";
+    // ---------------------------------------------------------------- level + rotation
+    private final SensorEventListener levelListener = new SensorEventListener() {
+        @Override
+        public void onSensorChanged(SensorEvent e) {
+            gX = gX * 0.82f + e.values[0] * 0.18f;
+            gY = gY * 0.82f + e.values[1] * 0.18f;
+            if (overlay == null) return;
+            // phone lying flat: no horizon to show
+            if (gX * gX + gY * gY < 9f) overlay.setRoll(Float.NaN);
+            else overlay.setRoll((float) Math.toDegrees(Math.atan2(gX, gY)));
+        }
+
+        @Override
+        public void onAccuracyChanged(Sensor s, int a) {
+        }
+    };
+
+    private void registerLevel() {
+        if (sensors == null) return;
+        sensors.unregisterListener(levelListener);
+        if (!levelOn) return;
+        Sensor g = sensors.getDefaultSensor(Sensor.TYPE_GRAVITY);
+        if (g == null) g = sensors.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
+        if (g != null) sensors.registerListener(levelListener, g, SensorManager.SENSOR_DELAY_UI);
+    }
+
+    private void onDeviceRotated(int d) {
+        List<View> v = new ArrayList<>(Arrays.asList(gearBtn, lookBtn, flipBtn, thumb));
+        for (int i = 0; i < zoomPills.getChildCount(); i++) v.add(zoomPills.getChildAt(i));
+        Ui.rotateUpright(d, v.toArray(new View[0]));
+    }
+
+    // ---------------------------------------------------------------- gallery thumbnail
+    private void setLast(Uri u, String mime) {
+        lastUri = u;
+        lastMime = mime;
+        if (!"image/x-adobe-dng".equals(mime)) thumbExec.execute(() -> loadThumb(u));
+    }
+
+    private void loadThumb(Uri u) {
+        try {
+            Bitmap b = getContentResolver().loadThumbnail(u, new Size(192, 192), null);
+            main.post(() -> thumb.setBitmap(b));
+        } catch (Exception e) {
+            CrashLog.note("thumb", e);
         }
     }
 
-    private boolean paramAvailable(int p) {
-        if (cur == null) return false;
-        switch (p) {
-            case P_ISO:
-            case P_SHUT:
-                return manualCapable();
-            case P_FOCUS:
-                return minFocus > 0;
-            case P_WB:
-                return awbModes.length > 1;
-            case P_EV:
-                return evRange != null && evRange.getUpper() > evRange.getLower() && !manualExp
-                        && !(mode == MODE_CINEMA && shutter180);
-            case P_ZOOM:
-                return zoomRange != null;
-            default:
-                return false;
-        }
-    }
-
-    private void updateParamLabels() {
-        for (int i = 0; i < paramChips.length; i++) {
-            String n = i == P_SHUT ? "S" : P_NAMES[i];
-            paramChips[i].setText(i == P_WB || i == P_ZOOM ? paramValue(i) : n + " " + paramValue(i));
-        }
-        if (selParam >= 0) sliderLabel.setText(P_NAMES[selParam] + "\n" + paramValue(selParam));
-    }
-
-    private void refreshParamUi() {
-        if (selParam >= 0 && !paramAvailable(selParam)) selParam = -1;
-        for (int i = 0; i < paramChips.length; i++) {
-            paramChips[i].setVisibility(paramAvailable(i) ? View.VISIBLE : View.GONE);
-            setChipOn(paramChips[i], i == selParam);
-        }
-        if (selParam < 0) {
-            sliderRow.setVisibility(View.GONE);
-        } else {
-            sliderRow.setVisibility(View.VISIBLE);
-            int max = 1000, prog = 0;
-            switch (selParam) {
-                case P_ISO:
-                    int cv = mode == MODE_CINEMA && shutter180 ? (autoIso ? cineIso : iso) : (manualExp ? iso : lastIso);
-                    prog = (int) Math.round(1000 * invLog(cv, isoRange.getLower(), isoRange.getUpper()));
-                    break;
-                case P_SHUT:
-                    prog = (int) Math.round(1000 * invLog(manualExp ? expNs : lastExp, expRange.getLower(), expMaxUsable()));
-                    break;
-                case P_FOCUS:
-                    prog = minFocus > 0 ? Math.round(1000 * focusDist / minFocus) : 0;
-                    break;
-                case P_WB:
-                    max = awbModes.length - 1;
-                    prog = awbIdx;
-                    break;
-                case P_EV:
-                    max = evRange.getUpper() - evRange.getLower();
-                    prog = evIdx - evRange.getLower();
-                    break;
-                case P_ZOOM:
-                    prog = (int) Math.round(1000 * invLog(zoom, zoomRange.getLower(), zoomRange.getUpper()));
-                    break;
-                default:
-                    break;
+    private void loadLatestThumb() {
+        Uri files = MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+        String[] proj = {MediaStore.MediaColumns._ID, MediaStore.MediaColumns.MIME_TYPE, MediaStore.Files.FileColumns.MEDIA_TYPE};
+        String sel = MediaStore.MediaColumns.RELATIVE_PATH + " LIKE ? AND " + MediaStore.MediaColumns.MIME_TYPE + " != ?";
+        try (Cursor c = getContentResolver().query(files, proj, sel, new String[]{FOLDER + "%", "image/x-adobe-dng"},
+                MediaStore.MediaColumns.DATE_ADDED + " DESC")) {
+            if (c != null && c.moveToFirst()) {
+                long id = c.getLong(0);
+                String mime = c.getString(1);
+                boolean video = c.getInt(2) == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO;
+                Uri base = video ? MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                        : MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+                Uri u = android.content.ContentUris.withAppendedId(base, id);
+                if (lastUri == null) {
+                    lastUri = u;
+                    lastMime = mime != null ? mime : (video ? "video/mp4" : "image/jpeg");
+                    loadThumb(u);
+                }
             }
-            slider.setMax(max);
-            slider.setProgress(prog);
+        } catch (Exception e) {
+            CrashLog.note("thumb query", e);
         }
-        updateParamLabels();
     }
 
-    private void refreshChips() {
-        if (cur != null) lensChip.setText(cur.label);
-        boolean video = isVideoMode();
-        boolean cine = mode == MODE_CINEMA;
-        fmtChip.setVisibility(mode == MODE_PHOTO ? View.VISIBLE : View.GONE);
-        resChip.setVisibility(video ? View.VISIBLE : View.GONE);
-        fpsChip.setVisibility(video ? View.VISIBLE : View.GONE);
-        brChip.setVisibility(video ? View.VISIBLE : View.GONE);
-        profChip.setVisibility(video ? View.VISIBLE : View.GONE);
-        eisChip.setVisibility(video && hasEis ? View.VISIBLE : View.GONE);
-        bakeChip.setVisibility(video ? View.VISIBLE : View.GONE);
-        s180Chip.setVisibility(cine && manualCapable() ? View.VISIBLE : View.GONE);
-        barsChip.setVisibility(cine ? View.VISIBLE : View.GONE);
-
-        if (cur != null && !cur.raw) {
-            fmtChip.setText("JPG (RAW n/a)");
-        } else {
-            fmtChip.setText(fmt == FMT_RAW_JPG ? "RAW + JPG" : fmt == FMT_JPG ? "JPG" : "RAW");
-        }
-        setChipOn(fmtChip, cur != null && cur.raw && fmt != FMT_JPG);
-        lookChip.setText("LOOK: " + lookName());
-        setChipOn(lookChip, !"natural".equals(grade.lookId));
-        setChipOn(gridChip, gridOn);
-        overlay.setGrid(gridOn);
-        overlay.setCinemaGuides(cine);
-
-        if (!vSizes.isEmpty()) {
-            Size s = vSizes.get(vSizeIdx);
-            String res = s.getHeight() >= 2160 ? "4K" : s.getHeight() + "p";
-            resChip.setText(res + " · " + (MediaFormat.MIMETYPE_VIDEO_HEVC.equals(vMime) ? "HEVC" : "H.264"));
-        }
-        fpsChip.setText(vFps + " fps");
-        brChip.setText(Math.round(effectiveBitrate() / 1e6) + " Mbps");
-        profChip.setText(profile == PROF_FLAT && !hasCurve ? "FLAT (n/a)" : PROF_NAMES[profile]);
-        setChipOn(profChip, profile != PROF_STD);
-        eisChip.setText(eisOn ? "EIS ON" : "EIS OFF");
-        setChipOn(eisChip, eisOn);
-        bakeChip.setText(bake ? "LOOK IN VIDEO: ON" : "LOOK IN VIDEO: OFF");
-        setChipOn(bakeChip, bake);
-        s180Chip.setText(shutter180 ? "180° SHUTTER" : "180° OFF");
-        setChipOn(s180Chip, shutter180);
-        barsChip.setText(barsOn ? "2.39 BARS: ON" : "2.39 BARS: OFF");
-        setChipOn(barsChip, barsOn);
-        for (int i = 0; i < modeTabs.length; i++) {
-            modeTabs[i].setTextColor(i == mode ? ACCENT : 0xCCFFFFFF);
-            modeTabs[i].setTypeface(Typeface.create("sans-serif-condensed", i == mode ? Typeface.BOLD : Typeface.NORMAL));
-        }
-        float a = recording ? 0.35f : 1f;
-        for (View v : new View[]{lensChip, fmtChip, resChip, fpsChip, brChip, profChip, eisChip, bakeChip, s180Chip,
-                barsChip, modeRow}) {
-            v.setAlpha(a);
-        }
-        refreshShutter();
-        if (!recording && statusText.getTag() == null) statusText.setVisibility(View.GONE);
-    }
-
-    private void buildZoomRow() {
-        zoomRow.removeAllViews();
-        if (zoomRange == null) {
-            zoomRow.setVisibility(View.GONE);
+    private void openLast() {
+        Uri u = lastUri;
+        if (u == null) {
+            showStatus("Abhi koi photo/video nahi li", 1500);
             return;
         }
-        List<Float> stops = new ArrayList<>();
-        float lo = zoomRange.getLower(), hi = zoomRange.getUpper();
-        if (lo < 0.95f) stops.add(lo);
-        stops.add(1f);
-        for (float z : new float[]{2f, 3f, 5f, 10f}) if (hi >= z) stops.add(z);
-        for (float z : stops) {
-            TextView t = chip(z < 1f ? String.format(Locale.US, "%.1f", z) : String.format(Locale.US, "%.0fx", z), v -> {
-                zoom = z;
-                highlightZoom();
-                updateParamLabels();
-                updateRepeating();
-            });
-            t.setTag(z);
-            t.setTextSize(11);
-            zoomRow.addView(t, chipLp());
-        }
-        zoomRow.setVisibility(View.VISIBLE);
-        highlightZoom();
-    }
-
-    private void highlightZoom() {
-        for (int i = 0; i < zoomRow.getChildCount(); i++) {
-            View v = zoomRow.getChildAt(i);
-            if (v instanceof TextView && v.getTag() instanceof Float) {
-                setChipOn((TextView) v, Math.abs((Float) v.getTag() - zoom) < 0.05f);
-            }
+        try {
+            Intent v = new Intent(Intent.ACTION_VIEW);
+            v.setDataAndType(u, lastMime);
+            v.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(v);
+        } catch (Exception e) {
+            showStatus("Gallery nahi khuli", 2000);
         }
     }
 
-    // ---------------------------------------------------------------- look dialog
-    private void showLookDialog() {
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(18), dp(6), dp(18), dp(6));
-
-        RadioGroup rg = new RadioGroup(this);
-        List<String> ids = new ArrayList<>();
-        for (Grade.Look l : Grade.LOOKS) ids.add(l.id);
-        for (String n : LutStore.list(this)) ids.add("cube:" + n);
-        for (int i = 0; i < ids.size(); i++) {
-            String id = ids.get(i);
-            RadioButton rb = new RadioButton(this);
-            rb.setId(View.generateViewId());
-            rb.setText(id.startsWith("cube:") ? "▣ " + id.substring(5) : Grade.findLook(id).name);
-            rb.setTextColor(Color.WHITE);
-            rb.setTag(id);
-            rg.addView(rb);
-            if (id.equals(grade.lookId)) rb.setChecked(true);
+    private void openEditor(boolean withLast) {
+        Intent i = new Intent(this, EditorActivity.class);
+        Uri u = lastUri;
+        if (withLast && u != null && !"image/x-adobe-dng".equals(lastMime)) {
+            i.setAction(Intent.ACTION_EDIT);
+            i.setDataAndType(u, lastMime);
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         }
-        rg.setOnCheckedChangeListener((g, checkedId) -> {
-            View v = g.findViewById(checkedId);
-            if (v != null && v.getTag() instanceof String) selectLook((String) v.getTag());
-        });
-        box.addView(rg);
+        startActivity(i);
+    }
 
-        boolean video = isVideoMode();
-        addDialogSlider(box, "Look strength", 0, 100, Math.round(grade.strength * 100), v -> {
-            grade.strength = v / 100f;
-            applyGrade();
-        });
-        addDialogSlider(box, "Film grain", 0, 100, Math.round(grain * 100), v -> {
-            grain = v / 100f;
-            pushEngineOptions();
-        });
-        addDialogSlider(box, "Vignette", 0, 100, Math.round(vignette * 100), v -> {
-            vignette = v / 100f;
-            pushEngineOptions();
-        });
-        if (video) {
-            addDialogSlider(box, "Denoise (GPU, live)", 0, 100, Math.round(videoDenoise * 100), v -> {
-                videoDenoise = v / 100f;
-                pushEngineOptions();
-            });
-            addDialogSlider(box, "Sharpen (+) / Soften (−)", -100, 100, Math.round(videoSharpen * 100), v -> {
-                videoSharpen = v / 100f;
-                pushEngineOptions();
-            });
+    // ---------------------------------------------------------------- bottom sheets
+    private View sheetCard, sheetDim;
+    private ScrollView sheetScroll;
+    private Runnable sheetRebuild;
+
+    @Override
+    public void onBackPressed() {
+        if (sheetOpen) {
+            closeSheet();
+        } else if (selParam >= 0) {
+            selParam = -1;
+            refreshParamUi();
         } else {
-            addDialogSlider(box, isBurstMode() ? "Extra denoise (HDR+/Night)" : "Denoise (GPU)", 0, 100,
-                    Math.round(photoDenoise * 100), v -> {
-                        photoDenoise = v / 100f;
-                        pushEngineOptions();
-                    });
-            addDialogSlider(box, "Sharpen (+) / Soften (−)", -100, 100, Math.round(photoSharpen * 100), v -> {
-                photoSharpen = v / 100f;
-                pushEngineOptions();
-            });
+            super.onBackPressed();
         }
-        TextView note = new TextView(this);
-        note.setTextColor(0x99FFFFFF);
-        note.setTextSize(11);
-        note.setText(video
-                ? "Video me look tabhi lagega jab 'LOOK IN VIDEO: ON' ho. Denoise aur sharpen/soften recording me hamesha lagte hain. 4K me zyada denoise GPU pe bhaari pad sakta hai."
-                : "Look, denoise aur sharpen JPG pe GPU se lagte hain. DNG hamesha original rehta hai.");
-        box.addView(note);
+    }
 
-        ScrollView sv = new ScrollView(this);
-        sv.addView(box);
-        AlertDialog d = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle("Look / Color grade")
-                .setView(sv)
-                .setPositiveButton("Done", null)
-                .setNeutralButton("Import .cube", (dd, w) -> {
-                    Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-                    i.addCategory(Intent.CATEGORY_OPENABLE);
-                    i.setType("*/*");
-                    startActivityForResult(i, REQ_CUBE);
-                })
-                .setNegativeButton("Export LUTs", (dd, w) -> lutExec.execute(() -> {
-                    try {
-                        int n = LutStore.exportAll(this);
-                        showStatus("✓ " + n + " LUTs → " + LutStore.EXPORT_FOLDER, 3500);
-                    } catch (Exception e) {
-                        showStatus("Export fail: " + e.getMessage(), 3500);
-                    }
-                }))
-                .create();
-        d.show();
-        Window w = d.getWindow();
-        if (w != null) {
-            w.setDimAmount(0.1f);
-            w.setGravity(Gravity.BOTTOM);
+    /** @param rebuild recreates the content (used when one option changes what the others offer) */
+    private void openSheet(String title, View content, boolean lightDim, Runnable rebuild) {
+        boolean animate = !sheetOpen;
+        int keepScroll = !animate && sheetScroll != null ? sheetScroll.getScrollY() : 0;
+        sheetRebuild = rebuild;
+        sheetHost.removeAllViews();
+        sheetDim = new View(this);
+        sheetDim.setBackgroundColor(lightDim ? 0x22000000 : 0x88000000);
+        sheetDim.setOnClickListener(v -> closeSheet());
+        sheetHost.addView(sheetDim, new FrameLayout.LayoutParams(-1, -1));
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setClickable(true);
+        GradientDrawable bg = new GradientDrawable();
+        float r = dp(24);
+        bg.setCornerRadii(new float[]{r, r, r, r, 0, 0, 0, 0});
+        bg.setColor(0xF2151515);
+        card.setBackground(bg);
+        card.setPadding(dp(18), dp(8), dp(18), insetBottom + dp(10));
+
+        View grip = new View(this);
+        GradientDrawable gg = new GradientDrawable();
+        gg.setCornerRadius(dp(2));
+        gg.setColor(0x55FFFFFF);
+        grip.setBackground(gg);
+        LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(dp(36), dp(4));
+        glp.gravity = Gravity.CENTER_HORIZONTAL;
+        glp.bottomMargin = dp(6);
+        card.addView(grip, glp);
+
+        LinearLayout head = new LinearLayout(this);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        TextView t = new TextView(this);
+        t.setText(title);
+        t.setTextColor(Color.WHITE);
+        t.setTextSize(18);
+        t.setTypeface(Ui.COND_BOLD);
+        head.addView(t, new LinearLayout.LayoutParams(0, -2, 1f));
+        Ui.IconView close = new Ui.IconView(this, Ui.IC_CLOSE);
+        close.setOnClickListener(v -> closeSheet());
+        head.addView(close, new LinearLayout.LayoutParams(dp(36), dp(36)));
+        card.addView(head, new LinearLayout.LayoutParams(-1, -2));
+
+        final int maxH = Math.round((root.getHeight() > 0 ? root.getHeight() : getResources().getDisplayMetrics().heightPixels) * 0.66f);
+        sheetScroll = new ScrollView(this) {
+            @Override
+            protected void onMeasure(int w, int h) {
+                super.onMeasure(w, View.MeasureSpec.makeMeasureSpec(maxH, View.MeasureSpec.AT_MOST));
+            }
+        };
+        sheetScroll.setVerticalScrollBarEnabled(false);
+        sheetScroll.addView(content);
+        card.addView(sheetScroll, new LinearLayout.LayoutParams(-1, -2));
+        sheetHost.addView(card, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
+        sheetCard = card;
+        sheetHost.setVisibility(View.VISIBLE);
+        sheetOpen = true;
+        if (animate) {
+            card.setTranslationY(maxH + dp(120));
+            card.animate().translationY(0).setDuration(240).setInterpolator(new android.view.animation.DecelerateInterpolator()).start();
+            sheetDim.setAlpha(0f);
+            sheetDim.animate().alpha(1f).setDuration(200).start();
+        } else {
+            final int y = keepScroll;
+            sheetScroll.post(() -> sheetScroll.scrollTo(0, y));
         }
+    }
+
+    private void rebuildSheet() {
+        if (sheetOpen && sheetRebuild != null) sheetRebuild.run();
+    }
+
+    private void closeSheet() {
+        if (!sheetOpen) return;
+        sheetOpen = false;
+        final View card = sheetCard;
+        if (card == null) {
+            sheetHost.setVisibility(View.GONE);
+            return;
+        }
+        if (sheetDim != null) sheetDim.animate().alpha(0f).setDuration(180).start();
+        card.animate().translationY(card.getHeight() + dp(40)).setDuration(200).withEndAction(() -> {
+            if (!sheetOpen) {
+                sheetHost.removeAllViews();
+                sheetHost.setVisibility(View.GONE);
+            }
+        }).start();
     }
 
     interface IntSetter {
         void set(int v);
     }
 
-    private void addDialogSlider(LinearLayout parent, String name, int min, int max, int value, IntSetter setter) {
+    interface BoolSetter {
+        void set(boolean v);
+    }
+
+    private LinearLayout vbox() {
+        LinearLayout b = new LinearLayout(this);
+        b.setOrientation(LinearLayout.VERTICAL);
+        b.setPadding(0, 0, 0, dp(8));
+        return b;
+    }
+
+    private void sheetSection(LinearLayout box, String t) {
+        TextView v = new TextView(this);
+        v.setText(t);
+        v.setTextColor(ACCENT);
+        v.setTextSize(12);
+        v.setTypeface(Ui.COND_BOLD);
+        v.setLetterSpacing(0.12f);
+        v.setPadding(0, dp(18), 0, dp(4));
+        box.addView(v);
+    }
+
+    private TextView sheetLabel(String label) {
+        TextView l = new TextView(this);
+        l.setText(label);
+        l.setTextColor(0xE6FFFFFF);
+        l.setTextSize(14);
+        l.setPadding(0, dp(10), 0, dp(6));
+        return l;
+    }
+
+    private void sheetChoice(LinearLayout box, String label, String[] opts, int sel, IntSetter set) {
+        box.addView(sheetLabel(label));
+        HorizontalScrollView hs = new HorizontalScrollView(this);
+        hs.setHorizontalScrollBarEnabled(false);
+        LinearLayout row = new LinearLayout(this);
+        final TextView[] chips = new TextView[opts.length];
+        for (int i = 0; i < opts.length; i++) {
+            final int k = i;
+            chips[i] = chip(opts[i], v -> {
+                for (int j = 0; j < chips.length; j++) setChipOn(chips[j], j == k);
+                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                set.set(k);
+            });
+            setChipOn(chips[i], i == sel);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+            lp.setMargins(0, 0, dp(8), 0);
+            row.addView(chips[i], lp);
+        }
+        hs.addView(row);
+        box.addView(hs);
+    }
+
+    private void sheetToggle(LinearLayout box, String label, String sub, boolean on, BoolSetter set) {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(8), 0, dp(8));
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        TextView l = new TextView(this);
+        l.setText(label);
+        l.setTextColor(0xE6FFFFFF);
+        l.setTextSize(14);
+        texts.addView(l);
+        if (sub != null) {
+            TextView s = new TextView(this);
+            s.setText(sub);
+            s.setTextColor(0x88FFFFFF);
+            s.setTextSize(11.5f);
+            texts.addView(s);
+        }
+        row.addView(texts, new LinearLayout.LayoutParams(0, -2, 1f));
+        android.widget.Switch sw = new android.widget.Switch(this);
+        sw.setChecked(on);
+        sw.setOnCheckedChangeListener((b, c) -> set.set(c));
+        row.addView(sw);
+        row.setOnClickListener(v -> sw.toggle());
+        box.addView(row);
+    }
+
+    private void sheetButton(LinearLayout box, String label, Runnable r) {
+        TextView b = new TextView(this);
+        b.setText(label);
+        b.setTextColor(Color.WHITE);
+        b.setTextSize(14);
+        b.setPadding(dp(14), dp(12), dp(14), dp(12));
+        GradientDrawable g = new GradientDrawable();
+        g.setCornerRadius(dp(12));
+        g.setColor(0x1FFFFFFF);
+        b.setBackground(g);
+        b.setOnClickListener(v -> r.run());
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.topMargin = dp(8);
+        box.addView(b, lp);
+    }
+
+    private void sheetNote(LinearLayout box, String t) {
+        TextView v = new TextView(this);
+        v.setText(t);
+        v.setTextColor(0x88FFFFFF);
+        v.setTextSize(11.5f);
+        v.setPadding(0, dp(6), 0, dp(2));
+        box.addView(v);
+    }
+
+    private void sheetSlider(LinearLayout parent, String name, int min, int max, int value, IntSetter setter) {
         TextView label = new TextView(this);
-        label.setTextColor(Color.WHITE);
-        label.setTextSize(12);
-        label.setText(name + "  " + value);
-        label.setPadding(0, dp(8), 0, 0);
+        label.setTextColor(0xE6FFFFFF);
+        label.setTextSize(13);
+        label.setText(name + "   " + value);
+        label.setPadding(0, dp(10), 0, 0);
         parent.addView(label);
         SeekBar sb = new SeekBar(this);
         sb.setMax(max - min);
@@ -2552,7 +3373,7 @@ public class MainActivity extends Activity implements GlEngine.Callback {
         sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar s, int p, boolean user) {
-                label.setText(name + "  " + (p + min));
+                label.setText(name + "   " + (p + min));
                 if (user) setter.set(p + min);
             }
 
@@ -2565,6 +3386,235 @@ public class MainActivity extends Activity implements GlEngine.Callback {
             }
         });
         parent.addView(sb, new LinearLayout.LayoutParams(-1, dp(36)));
+    }
+
+    // ---------------------------------------------------------------- settings
+    private void showSettings() {
+        if (recording) return;
+        LinearLayout box = vbox();
+
+        sheetSection(box, "PHOTO");
+        if (cur != null && cur.raw) {
+            sheetChoice(box, "Format (PHOTO / PRO)", new String[]{"RAW + JPG", "JPG", "RAW (DNG)"}, fmt, v -> {
+                fmt = v;
+                refreshChips();
+            });
+        }
+        int ti = 0;
+        for (int i = 0; i < TIMERS.length; i++) if (TIMERS[i] == timerSec) ti = i;
+        sheetChoice(box, "Timer", new String[]{"OFF", "3 sec", "10 sec"}, ti, v -> {
+            timerSec = TIMERS[v];
+            refreshChips();
+        });
+        sheetChoice(box, "HDR+ frames (zyada = kam noise, thoda zyada time)", intLabels(HDR_FRAMES), indexOf(HDR_FRAMES, hdrFrames), v -> {
+            hdrFrames = HDR_FRAMES[v];
+            refreshChips();
+        });
+        sheetChoice(box, "NIGHT frames", intLabels(NIGHT_FRAMES), indexOf(NIGHT_FRAMES, nightFrames), v -> {
+            nightFrames = NIGHT_FRAMES[v];
+            refreshChips();
+        });
+        if (oemAvailable(MODE_NIGHT) || oemAvailable(MODE_HDR)) {
+            sheetChoice(box, "NIGHT / HDR+ engine", new String[]{"PIJUSH (RAW merge)", "PHONE (Nothing)"}, useOem ? 1 : 0, v -> {
+                useOem = v == 1;
+                oemFailed = false;
+                refreshChips();
+                refreshParamUi();
+                if (isBurstMode()) startSession();
+            });
+            sheetNote(box, "Phone engine " + (oemAvailable(MODE_NIGHT) ? "NIGHT " : "") + (oemAvailable(MODE_HDR) ? "HDR " : "")
+                    + "deta hai. PIJUSH engine me DNG bhi milta hai.");
+        } else {
+            sheetNote(box, "Nothing ne apna Night/HDR engine (Camera2 Extensions) is phone pe apps ke liye nahi khola, isliye PIJUSH engine (RAW merge) chalta hai.");
+        }
+
+        sheetSection(box, "VIDEO");
+        if (!vSizes.isEmpty()) {
+            String[] res = new String[vSizes.size()];
+            for (int i = 0; i < res.length; i++) {
+                Size s = vSizes.get(i);
+                res[i] = s.getHeight() >= 2160 ? "4K" : s.getHeight() + "p";
+            }
+            sheetChoice(box, "Resolution", res, vSizeIdx, v -> {
+                setRes(v);
+                rebuildSheet();
+            });
+        }
+        String[] fps = new String[vFpsList.size()];
+        for (int i = 0; i < fps.length; i++) fps[i] = vFpsList.get(i) + " fps";
+        sheetChoice(box, "Frame rate", fps, Math.max(0, vFpsList.indexOf(vFps)), v -> {
+            setFps(vFpsList.get(v));
+            rebuildSheet();
+        });
+        String[] br = new String[BITRATES_MBPS.length];
+        for (int i = 0; i < br.length; i++) br[i] = BITRATES_MBPS[i] + " Mbps";
+        sheetChoice(box, "Bitrate (zyada = kam blocky)", br, vBitrateIdx, v -> {
+            vBitrateIdx = v;
+            refreshChips();
+        });
+        sheetChoice(box, "Codec", new String[]{"HEVC (H.265)", "H.264"}, codecPref, v -> {
+            codecPref = v;
+            pickEncoder();
+            refreshChips();
+        });
+        sheetChoice(box, "Picture profile", new String[]{"STANDARD", "NATURAL (no oversharpen)", "FLAT LOG"}, profile, v -> {
+            profile = v;
+            applyGrade();
+            refreshChips();
+            updateRepeating();
+        });
+        sheetToggle(box, "Look video me lagao", "OFF = clean video, baad me editor/DaVinci me grade karo", bake, v -> {
+            bake = v;
+            pushEngineOptions();
+        });
+        if (hasEis) {
+            sheetToggle(box, "Stabilisation (EIS)", "Thoda crop hota hai", eisOn, v -> {
+                eisOn = v;
+                updateRepeating();
+            });
+        }
+        sheetChoice(box, "Anti-flicker (tube light / LED)", new String[]{"50 Hz (India)", "60 Hz", "AUTO"}, flicker, v -> {
+            flicker = v;
+            updateRepeating();
+            updateHudValues();
+        });
+
+        sheetSection(box, "CINE");
+        sheetChoice(box, "Frame (asli crop, file bhi isi size ki banegi)",
+                new String[]{"2.40:1 cinema", "1.85:1", "16:9 (no crop)"}, cropIdx, v -> {
+                    cropIdx = v;
+                    refreshChips();
+                });
+        sheetToggle(box, "180° shutter rule", "Natural motion blur; light zyada ho to ND filter lagao", shutter180, v -> {
+            shutter180 = v;
+            if (v && mode == MODE_CINEMA) enterCinemaDefaults(false);
+            pushEngineOptions();
+            refreshParamUi();
+            updateRepeating();
+        });
+
+        sheetSection(box, "SCREEN");
+        sheetToggle(box, "Grid", null, gridOn, v -> {
+            gridOn = v;
+            refreshChips();
+        });
+        sheetToggle(box, "Level (horizon line)", null, levelOn, v -> {
+            levelOn = v;
+            registerLevel();
+            refreshChips();
+        });
+        sheetToggle(box, "Histogram", null, histOn, v -> {
+            histOn = v;
+            pushEngineOptions();
+            refreshChips();
+        });
+        sheetToggle(box, "Zebra", "Jahan highlights phat rahe hain wahan dhariyan", zebraOn, v -> {
+            zebraOn = v;
+            pushEngineOptions();
+        });
+        sheetToggle(box, "Focus peaking", "Focus wale edges laal dikhenge (manual focus me kaam ka)", peakOn, v -> {
+            peakOn = v;
+            pushEngineOptions();
+        });
+        sheetToggle(box, "Volume button = shutter", null, volKey, v -> volKey = v);
+
+        sheetSection(box, "TOOLS");
+        sheetButton(box, "Look / color grade", () -> {
+            closeSheet();
+            main.postDelayed(this::showLookSheet, 220);
+        });
+        sheetButton(box, "Editor (photo + video, denoise, LUT)", () -> {
+            closeSheet();
+            openEditor(false);
+        });
+        sheetButton(box, "LUT import (.cube)", this::importCube);
+        sheetButton(box, "LUTs export (DaVinci / Lightroom ke liye)", this::exportLuts);
+        sheetButton(box, "Camera info (debug report)", this::showCameraInfo);
+        sheetNote(box, "PijushCam v" + VERSION + "  ·  buildwithpijush");
+        openSheet("Settings", box, false, this::showSettings);
+    }
+
+    private static String[] intLabels(int[] a) {
+        String[] s = new String[a.length];
+        for (int i = 0; i < a.length; i++) s[i] = String.valueOf(a[i]);
+        return s;
+    }
+
+    private static int indexOf(int[] a, int v) {
+        for (int i = 0; i < a.length; i++) if (a[i] == v) return i;
+        return 0;
+    }
+
+    private void importCube() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        startActivityForResult(i, REQ_CUBE);
+    }
+
+    private void exportLuts() {
+        lutExec.execute(() -> {
+            try {
+                int n = LutStore.exportAll(this);
+                showStatus("✓ " + n + " LUTs → " + LutStore.EXPORT_FOLDER, 3500);
+            } catch (Exception e) {
+                showStatus("Export fail: " + e.getMessage(), 3500);
+            }
+        });
+    }
+
+    // ---------------------------------------------------------------- look sheet
+    private void showLookSheet() {
+        LinearLayout box = vbox();
+        List<String> ids = new ArrayList<>();
+        for (Grade.Look l : Grade.LOOKS) ids.add(l.id);
+        for (String n : LutStore.list(this)) ids.add("cube:" + n);
+        String[] names = new String[ids.size()];
+        int sel = 0;
+        for (int i = 0; i < ids.size(); i++) {
+            String id = ids.get(i);
+            names[i] = id.startsWith("cube:") ? "▣ " + id.substring(5) : Grade.findLook(id).name;
+            if (id.equals(grade.lookId)) sel = i;
+        }
+        sheetChoice(box, "Look", names, sel, v -> selectLook(ids.get(v)));
+        boolean video = isVideoMode();
+        sheetSlider(box, "Look strength", 0, 100, Math.round(grade.strength * 100), v -> {
+            grade.strength = v / 100f;
+            applyGrade();
+        });
+        sheetSlider(box, "Film grain", 0, 100, Math.round(grain * 100), v -> {
+            grain = v / 100f;
+            pushEngineOptions();
+        });
+        sheetSlider(box, "Vignette", 0, 100, Math.round(vignette * 100), v -> {
+            vignette = v / 100f;
+            pushEngineOptions();
+        });
+        if (video) {
+            sheetSlider(box, "Denoise (GPU, live)", 0, 100, Math.round(videoDenoise * 100), v -> {
+                videoDenoise = v / 100f;
+                pushEngineOptions();
+            });
+            sheetSlider(box, "Sharpen (+) / Soften (−)", -100, 100, Math.round(videoSharpen * 100), v -> {
+                videoSharpen = v / 100f;
+                pushEngineOptions();
+            });
+        } else {
+            sheetSlider(box, isBurstMode() ? "Extra denoise (HDR+/Night)" : "Denoise (GPU)", 0, 100,
+                    Math.round(photoDenoise * 100), v -> {
+                        photoDenoise = v / 100f;
+                        pushEngineOptions();
+                    });
+            sheetSlider(box, "Sharpen (+) / Soften (−)", -100, 100, Math.round(photoSharpen * 100), v -> {
+                photoSharpen = v / 100f;
+                pushEngineOptions();
+            });
+        }
+        sheetNote(box, video
+                ? "Video me look tabhi lagega jab Settings > 'Look video me lagao' ON ho. Denoise aur sharpen/soften hamesha lagte hain."
+                : "Look, denoise aur sharpen JPG pe GPU se lagte hain. DNG hamesha original rehta hai.");
+        sheetButton(box, "LUT import (.cube)", this::importCube);
+        openSheet("Look / Color grade", box, true, this::showLookSheet);
     }
 
     // ---------------------------------------------------------------- info
@@ -2583,8 +3633,11 @@ public class MainActivity extends Activity implements GlEngine.Callback {
         s.append("\nactive physical lens: ").append(activePhys != null ? activePhys : "-");
         s.append("\nedge modes: ").append(Arrays.toString(ch.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)));
         s.append("\nnoise reduction: ").append(Arrays.toString(ch.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)));
-        s.append("\ntonemap: ").append(Arrays.toString(ch.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES)));
+        s.append("\ntonemap: ").append(Arrays.toString(ch.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES)))
+                .append("  max curve points ").append(maxCurvePts);
         s.append("\nOIS ").append(hasOis).append("  EIS ").append(hasEis).append("  shading map ").append(hasShadingMap);
+        s.append("\nCamera2 extensions (phone engine): ").append(Arrays.toString(extSupported))
+                .append("  [0 auto, 1 face, 2 bokeh, 3 HDR, 4 NIGHT]");
         if (Build.VERSION.SDK_INT >= 33) {
             try {
                 DynamicRangeProfiles dr = ch.get(CameraCharacteristics.REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES);
@@ -2606,7 +3659,13 @@ public class MainActivity extends Activity implements GlEngine.Callback {
         s.append("\nAE fps ranges: ").append(Arrays.toString(fpsRanges));
         s.append("\nISO ").append(isoRange).append("  exposure ").append(expRange);
         if (zoomRange != null) s.append("\nzoom ").append(zoomRange);
-        s.append("\nencoder ").append(vMime).append(" max ").append(vMaxBitrate / 1_000_000).append(" Mbps\n");
+        s.append("\nencoder ").append(vMime).append(" max ").append(vMaxBitrate / 1_000_000).append(" Mbps");
+        if (!vSizes.isEmpty()) {
+            Size vs = vSizes.get(vSizeIdx);
+            s.append("\ncinema crop 2.40 at ").append(vs.getWidth()).append('x').append(Math.round(vs.getWidth() / 2.4f / 16f) * 16)
+                    .append(VideoGrader.maxBitrate(vMime, vs.getWidth(), Math.round(vs.getWidth() / 2.4f / 16f) * 16, vFps) > 0 ? " ✓" : " ✗");
+        }
+        s.append("\nheap ").append(Runtime.getRuntime().maxMemory() / (1024 * 1024)).append(" MB\n");
         // Vendor (non-android.*) keys: where phone makers hide multi-lens / zoom controls.
         try {
             CameraCharacteristics lc = manager.getCameraCharacteristics(cur.openId);
@@ -2669,28 +3728,17 @@ public class MainActivity extends Activity implements GlEngine.Callback {
                 .show();
     }
 
-    private void openLast() {
-        Uri u = lastUri;
-        if (u == null) {
-            showStatus("Abhi koi photo/video nahi li", 1500);
-            return;
-        }
-        try {
-            Intent v = new Intent(Intent.ACTION_VIEW);
-            v.setDataAndType(u, lastMime);
-            v.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            startActivity(v);
-        } catch (Exception e) {
-            showStatus("Gallery nahi khuli", 2000);
-        }
-    }
+    private GradientDrawable statusBg;
 
     private void showStatus(final String msg, final long ms) {
         main.post(() -> {
+            if (statusText == null) return;
             if (recording && recStart != 0 && !msg.startsWith("✓")) {
                 Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
                 return;
             }
+            if (countdown > 0) return;
+            statusBg.setColor(0xCC000000);
             statusText.setText(msg);
             statusText.setVisibility(View.VISIBLE);
             final Object token = new Object();
@@ -2704,6 +3752,16 @@ public class MainActivity extends Activity implements GlEngine.Callback {
         });
     }
 
+    private void tickTimer() {
+        if (!recording || recStart == 0) return;
+        long s = (SystemClock.elapsedRealtime() - recStart) / 1000;
+        statusBg.setColor(0xE6D32F2F);
+        statusText.setText(String.format(Locale.US, "●  %02d:%02d", s / 60, s % 60));
+        statusText.setVisibility(View.VISIBLE);
+        statusText.setTag(null);
+        main.postDelayed(this::tickTimer, 500);
+    }
+
     // ======================================================================== UI building
     private int dp(float v) {
         return Math.round(v * getResources().getDisplayMetrics().density);
@@ -2714,14 +3772,14 @@ public class MainActivity extends Activity implements GlEngine.Callback {
         t.setText(text);
         t.setTextColor(Color.WHITE);
         t.setTextSize(12);
-        t.setTypeface(Typeface.create("sans-serif-condensed", Typeface.BOLD));
+        t.setTypeface(Ui.COND_BOLD);
         t.setGravity(Gravity.CENTER);
         t.setSingleLine(true);
         t.setPadding(dp(12), dp(7), dp(12), dp(7));
         GradientDrawable g = new GradientDrawable();
         g.setCornerRadius(dp(18));
-        g.setColor(0x66000000);
-        g.setStroke(dp(1), 0x55FFFFFF);
+        g.setColor(0x40000000);
+        g.setStroke(dp(1), 0x40FFFFFF);
         t.setBackground(g);
         t.setOnClickListener(l);
         return t;
@@ -2729,15 +3787,9 @@ public class MainActivity extends Activity implements GlEngine.Callback {
 
     private void setChipOn(TextView t, boolean on) {
         GradientDrawable g = (GradientDrawable) t.getBackground();
-        g.setColor(on ? ACCENT : 0x66000000);
-        g.setStroke(dp(1), on ? ACCENT : 0x55FFFFFF);
+        g.setColor(on ? ACCENT : 0x40000000);
+        g.setStroke(dp(1), on ? ACCENT : 0x40FFFFFF);
         t.setTextColor(on ? Color.BLACK : Color.WHITE);
-    }
-
-    private LinearLayout.LayoutParams chipLp() {
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
-        lp.setMargins(dp(4), 0, dp(4), 0);
-        return lp;
     }
 
     private void buildUi() {
@@ -2767,228 +3819,230 @@ public class MainActivity extends Activity implements GlEngine.Callback {
         });
         root.addView(textureView, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
 
+        // ---- preview gestures: tap = focus, long-press = AE/AF lock, pinch = zoom, swipe = mode
         overlay = new Views.OverlayView(this, dp(1), dp(36));
-        overlay.setOnTouchListener((v, e) -> {
-            if (e.getAction() == MotionEvent.ACTION_UP) {
-                onTap(e.getX(), e.getY(), v.getWidth(), v.getHeight());
-                v.performClick();
+        final GestureDetector gd = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
+            @Override
+            public boolean onDown(MotionEvent e) {
+                return true;
             }
+
+            @Override
+            public boolean onSingleTapUp(MotionEvent e) {
+                if (selParam >= 0) {
+                    selParam = -1;
+                    refreshParamUi();
+                    return true;
+                }
+                onTap(e.getX(), e.getY(), overlay.getWidth(), overlay.getHeight(), false);
+                return true;
+            }
+
+            @Override
+            public void onLongPress(MotionEvent e) {
+                onTap(e.getX(), e.getY(), overlay.getWidth(), overlay.getHeight(), true);
+            }
+
+            @Override
+            public boolean onFling(MotionEvent e1, MotionEvent e2, float vx, float vy) {
+                if (e1 == null || recording) return false;
+                float dx = e2.getX() - e1.getX(), dy = e2.getY() - e1.getY();
+                if (Math.abs(dx) > dp(70) && Math.abs(dx) > Math.abs(dy) * 1.6f && Math.abs(vx) > 500) {
+                    setMode(mode + (dx < 0 ? 1 : -1));
+                    return true;
+                }
+                return false;
+            }
+        });
+        final ScaleGestureDetector sgd = new ScaleGestureDetector(this, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            @Override
+            public boolean onScale(ScaleGestureDetector d) {
+                if (zoomRange == null) return false;
+                float z = zoomRange.clamp(zoom * d.getScaleFactor());
+                if (Math.abs(z - zoom) > 0.005f) {
+                    zoom = z;
+                    highlightZoom();
+                    updateRepeating();
+                }
+                return true;
+            }
+        });
+        overlay.setOnTouchListener((v, e) -> {
+            sgd.onTouchEvent(e);
+            if (!sgd.isInProgress()) gd.onTouchEvent(e);
+            if (e.getAction() == MotionEvent.ACTION_UP) v.performClick();
             return true;
         });
         root.addView(overlay, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
 
-        // ---- top bar ----
+        histView = new Ui.HistogramView(this);
+        root.addView(histView, new FrameLayout.LayoutParams(dp(96), dp(50), Gravity.TOP | Gravity.START));
+
+        // ---- top bar: settings · quick chips · look
         topBar = new LinearLayout(this);
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
-        topBar.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{0xCC000000, 0x00000000}));
-        HorizontalScrollView topScroll = new HorizontalScrollView(this);
-        topScroll.setHorizontalScrollBarEnabled(false);
-        LinearLayout topChips = new LinearLayout(this);
-        topChips.setOrientation(LinearLayout.HORIZONTAL);
-
-        lookChip = chip("LOOK", v -> showLookDialog());
-        fmtChip = chip("RAW + JPG", v -> {
-            if (cur == null || !cur.raw || recording) return;
-            fmt = (fmt + 1) % 3;
-            refreshChips();
-        });
-        resChip = chip("4K", v -> {
-            if (recording || vSizes.isEmpty()) return;
-            vSizeIdx = (vSizeIdx + 1) % vSizes.size();
-            buildFpsList();
-            refreshChips();
-            startSession();
-        });
-        fpsChip = chip("30 fps", v -> {
-            if (recording || vFpsList.isEmpty()) return;
-            int i = vFpsList.indexOf(vFps);
-            vFps = vFpsList.get((i + 1) % vFpsList.size());
-            pickEncoder();
-            refreshChips();
-            refreshParamUi();
-            updateRepeating();
-        });
-        brChip = chip("100 Mbps", v -> {
-            if (recording) return;
-            vBitrateIdx = (vBitrateIdx + 1) % BITRATES_MBPS.length;
-            refreshChips();
-        });
-        profChip = chip("NATURAL", v -> {
-            if (recording) return;
-            profile = (profile + 1) % 3;
-            applyGrade();
-            refreshChips();
-            updateRepeating();
-        });
-        eisChip = chip("EIS OFF", v -> {
-            if (recording) return;
-            eisOn = !eisOn;
-            refreshChips();
-            updateRepeating();
-        });
-        bakeChip = chip("LOOK IN VIDEO", v -> {
-            if (recording) return;
-            bake = !bake;
-            pushEngineOptions();
-            refreshChips();
-        });
-        s180Chip = chip("180°", v -> {
-            if (recording) return;
-            shutter180 = !shutter180;
-            if (shutter180) enterCinemaDefaults(false);
-            pushEngineOptions();
-            refreshChips();
-            refreshParamUi();
-            updateRepeating();
-        });
-        barsChip = chip("2.39 BARS", v -> {
-            if (recording) return;
-            barsOn = !barsOn;
-            refreshChips();
-        });
-        gridChip = chip("GRID", v -> {
-            gridOn = !gridOn;
-            refreshChips();
-        });
-        TextView editChip = chip("✎ EDIT", v -> startActivity(new Intent(this, EditorActivity.class)));
-        TextView infoChip = chip("ⓘ INFO", v -> showCameraInfo());
-        for (TextView t : new TextView[]{lookChip, fmtChip, resChip, fpsChip, brChip, profChip, bakeChip, s180Chip,
-                barsChip, eisChip, gridChip, editChip, infoChip}) {
-            topChips.addView(t, chipLp());
+        gearBtn = new Ui.IconView(this, Ui.IC_GEAR);
+        gearBtn.setOnClickListener(v -> showSettings());
+        topBar.addView(gearBtn, new LinearLayout.LayoutParams(dp(42), dp(42)));
+        quickRow = new LinearLayout(this);
+        quickRow.setGravity(Gravity.CENTER);
+        for (int i = 0; i < quick.length; i++) {
+            final int k = i;
+            quick[i] = chip("", v -> onQuick(k));
+            quick[i].setTextSize(11.5f);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+            lp.setMargins(dp(3), 0, dp(3), 0);
+            quickRow.addView(quick[i], lp);
         }
-        topScroll.addView(topChips);
-        topBar.addView(topScroll, new LinearLayout.LayoutParams(-1, -2));
+        topBar.addView(quickRow, new LinearLayout.LayoutParams(0, -2, 1f));
+        lookBtn = new Ui.IconView(this, Ui.IC_LOOK);
+        lookBtn.setOnClickListener(v -> {
+            if (!recording) showLookSheet();
+        });
+        topBar.addView(lookBtn, new LinearLayout.LayoutParams(dp(42), dp(42)));
         root.addView(topBar, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
 
-        // ---- status pill ----
+        // ---- status pill
         statusText = new TextView(this);
         statusText.setTextColor(Color.WHITE);
         statusText.setTextSize(13);
         statusText.setTypeface(Typeface.DEFAULT_BOLD);
+        statusText.setGravity(Gravity.CENTER);
         statusText.setPadding(dp(14), dp(6), dp(14), dp(6));
-        GradientDrawable sg = new GradientDrawable();
-        sg.setCornerRadius(dp(16));
-        sg.setColor(0xAA000000);
-        statusText.setBackground(sg);
+        statusBg = new GradientDrawable();
+        statusBg.setCornerRadius(dp(16));
+        statusBg.setColor(0xCC000000);
+        statusText.setBackground(statusBg);
         statusText.setVisibility(View.GONE);
         statusLp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-        statusLp.topMargin = dp(64);
+        statusLp.topMargin = dp(70);
+        statusLp.leftMargin = dp(24);
+        statusLp.rightMargin = dp(24);
         root.addView(statusText, statusLp);
 
-        // ---- bottom panel ----
+        // ---- bottom panel
         bottom = new LinearLayout(this);
         bottom.setOrientation(LinearLayout.VERTICAL);
         bottom.setBackground(new GradientDrawable(GradientDrawable.Orientation.BOTTOM_TOP,
-                new int[]{0xEE000000, 0x99000000, 0x00000000}));
+                new int[]{0xF0000000, 0xB0000000, 0x00000000}));
 
-        infoText = new TextView(this);
-        infoText.setTextColor(0xCCFFFFFF);
-        infoText.setTextSize(11);
-        infoText.setTypeface(Typeface.MONOSPACE);
-        infoText.setGravity(Gravity.CENTER);
-        bottom.addView(infoText, new LinearLayout.LayoutParams(-1, -2));
+        infoLine = new TextView(this);
+        infoLine.setTextColor(0x99FFFFFF);
+        infoLine.setTextSize(10.5f);
+        infoLine.setTypeface(Ui.COND);
+        infoLine.setGravity(Gravity.CENTER);
+        infoLine.setSingleLine(true);
+        bottom.addView(infoLine, new LinearLayout.LayoutParams(-1, -2));
 
-        sliderRow = new LinearLayout(this);
-        sliderRow.setOrientation(LinearLayout.HORIZONTAL);
-        sliderRow.setGravity(Gravity.CENTER_VERTICAL);
-        sliderRow.setPadding(0, dp(6), 0, dp(2));
-        sliderLabel = new TextView(this);
-        sliderLabel.setTextColor(ACCENT);
-        sliderLabel.setTextSize(12);
-        sliderLabel.setTypeface(Typeface.DEFAULT_BOLD);
-        sliderLabel.setGravity(Gravity.CENTER);
-        sliderRow.addView(sliderLabel, new LinearLayout.LayoutParams(dp(78), -2));
-        slider = new SeekBar(this);
-        slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            @Override
-            public void onProgressChanged(SeekBar sb, int progress, boolean fromUser) {
-                if (fromUser) onSlider(progress);
-            }
+        zoomPills = new LinearLayout(this);
+        zoomPills.setGravity(Gravity.CENTER);
+        zoomPills.setPadding(0, dp(6), 0, dp(6));
+        bottom.addView(zoomPills, new LinearLayout.LayoutParams(-1, -2));
 
-            @Override
-            public void onStartTrackingTouch(SeekBar sb) {
-            }
-
-            @Override
-            public void onStopTrackingTouch(SeekBar sb) {
-            }
+        dialPanel = new LinearLayout(this);
+        dialPanel.setOrientation(LinearLayout.VERTICAL);
+        dialPanel.setPadding(dp(14), dp(6), dp(14), 0);
+        LinearLayout dialHead = new LinearLayout(this);
+        dialHead.setGravity(Gravity.CENTER_VERTICAL);
+        dialTitle = new TextView(this);
+        dialTitle.setTextColor(0xAAFFFFFF);
+        dialTitle.setTextSize(11);
+        dialTitle.setTypeface(Ui.COND_BOLD);
+        dialTitle.setLetterSpacing(0.12f);
+        dialHead.addView(dialTitle, new LinearLayout.LayoutParams(0, -2, 1f));
+        dialAuto = chip("AUTO", v -> onDialAuto());
+        dialAuto.setTextSize(11);
+        dialHead.addView(dialAuto);
+        dialPanel.addView(dialHead, new LinearLayout.LayoutParams(-1, -2));
+        dial = new Ui.RulerDial(this);
+        dial.setListener((idx, fromUser) -> {
+            if (fromUser) onDialChange(idx);
         });
-        sliderRow.addView(slider, new LinearLayout.LayoutParams(0, dp(40), 1f));
-        autoChip = chip("AUTO", v -> onAuto());
-        sliderRow.addView(autoChip, chipLp());
-        sliderRow.setVisibility(View.GONE);
-        bottom.addView(sliderRow, new LinearLayout.LayoutParams(-1, -2));
+        dialPanel.addView(dial, new LinearLayout.LayoutParams(-1, -2));
+        dialPanel.setVisibility(View.GONE);
+        bottom.addView(dialPanel, new LinearLayout.LayoutParams(-1, -2));
 
-        HorizontalScrollView pScroll = new HorizontalScrollView(this);
-        pScroll.setHorizontalScrollBarEnabled(false);
-        LinearLayout pRow = new LinearLayout(this);
-        pRow.setOrientation(LinearLayout.HORIZONTAL);
-        pRow.setPadding(0, dp(6), 0, dp(2));
-        for (int i = 0; i < paramChips.length; i++) {
+        hud = new LinearLayout(this);
+        hud.setGravity(Gravity.CENTER);
+        hud.setPadding(dp(6), dp(4), dp(6), dp(2));
+        for (int i = 0; i < hudItem.length; i++) {
             final int p = i;
-            paramChips[i] = chip(P_NAMES[i], v -> onParamChip(p));
-            pRow.addView(paramChips[i], chipLp());
+            LinearLayout it = new LinearLayout(this);
+            it.setOrientation(LinearLayout.VERTICAL);
+            it.setGravity(Gravity.CENTER);
+            it.setPadding(dp(10), dp(4), dp(10), dp(4));
+            GradientDrawable g = new GradientDrawable();
+            g.setCornerRadius(dp(12));
+            g.setColor(0);
+            it.setBackground(g);
+            hudLabel[i] = new TextView(this);
+            hudLabel[i].setTextColor(0x99FFFFFF);
+            hudLabel[i].setTextSize(9.5f);
+            hudLabel[i].setTypeface(Ui.COND_BOLD);
+            hudLabel[i].setLetterSpacing(0.08f);
+            hudValue[i] = new TextView(this);
+            hudValue[i].setTextColor(Color.WHITE);
+            hudValue[i].setTextSize(14.5f);
+            hudValue[i].setTypeface(Ui.COND_BOLD);
+            hudValue[i].setSingleLine(true);
+            it.addView(hudLabel[i]);
+            it.addView(hudValue[i]);
+            it.setOnClickListener(v -> onHud(p));
+            hudItem[i] = it;
+            hud.addView(it, new LinearLayout.LayoutParams(-2, -2));
         }
-        pScroll.addView(pRow);
-        LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(-2, -2);
-        pLp.gravity = Gravity.CENTER_HORIZONTAL;
-        bottom.addView(pScroll, pLp);
+        bottom.addView(hud, new LinearLayout.LayoutParams(-1, -2));
 
-        zoomRow = new LinearLayout(this);
-        zoomRow.setOrientation(LinearLayout.HORIZONTAL);
-        zoomRow.setPadding(0, dp(6), 0, 0);
-        LinearLayout.LayoutParams zLp = new LinearLayout.LayoutParams(-2, -2);
-        zLp.gravity = Gravity.CENTER_HORIZONTAL;
-        bottom.addView(zoomRow, zLp);
-
-        HorizontalScrollView mScroll = new HorizontalScrollView(this);
-        mScroll.setHorizontalScrollBarEnabled(false);
-        modeRow = new LinearLayout(this);
-        modeRow.setOrientation(LinearLayout.HORIZONTAL);
-        modeRow.setPadding(0, dp(10), 0, dp(2));
-        for (int i = 0; i < modeTabs.length; i++) {
-            final int m = i;
-            TextView t = new TextView(this);
-            t.setText(MODE_NAMES[i]);
-            t.setTextSize(14);
-            t.setPadding(dp(12), dp(4), dp(12), dp(4));
-            t.setOnClickListener(v -> setMode(m));
-            modeTabs[i] = t;
-            modeRow.addView(t);
-        }
-        mScroll.addView(modeRow);
-        LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(-2, -2);
-        mLp.gravity = Gravity.CENTER_HORIZONTAL;
-        bottom.addView(mScroll, mLp);
+        modeRail = new Ui.ModeRail(this, MODE_NAMES);
+        modeRail.setListener(this::setMode);
+        modeRail.select(mode, false);
+        bottom.addView(modeRail, new LinearLayout.LayoutParams(-1, dp(42)));
 
         FrameLayout controls = new FrameLayout(this);
-        viewChip = chip("▣ VIEW", v -> openLast());
-        viewChip.setTextSize(13);
-        controls.addView(viewChip, new FrameLayout.LayoutParams(-2, -2, Gravity.START | Gravity.CENTER_VERTICAL));
-        shutter = new Views.ShutterView(this, dp(4));
-        shutter.setOnClickListener(v -> onShutter());
-        controls.addView(shutter, new FrameLayout.LayoutParams(dp(78), dp(78), Gravity.CENTER));
-        lensChip = chip("LENS", v -> showLensPicker());
-        lensChip.setTextSize(13);
-        lensChip.setOnLongClickListener(v -> {
-            showCameraInfo();
+        thumb = new Ui.ThumbView(this);
+        thumb.setOnClickListener(v -> openLast());
+        thumb.setOnLongClickListener(v -> {
+            openEditor(true);
             return true;
         });
-        controls.addView(lensChip, new FrameLayout.LayoutParams(-2, -2, Gravity.END | Gravity.CENTER_VERTICAL));
-        bottom.addView(controls, new LinearLayout.LayoutParams(-1, dp(100)));
-
+        FrameLayout.LayoutParams tl = new FrameLayout.LayoutParams(dp(54), dp(54), Gravity.START | Gravity.CENTER_VERTICAL);
+        tl.leftMargin = dp(30);
+        controls.addView(thumb, tl);
+        shutter = new Views.ShutterView(this, dp(4));
+        shutter.setOnClickListener(v -> onShutter());
+        controls.addView(shutter, new FrameLayout.LayoutParams(dp(80), dp(80), Gravity.CENTER));
+        flipBtn = new Ui.IconView(this, Ui.IC_FLIP);
+        flipBtn.setOnClickListener(v -> flipCamera());
+        flipBtn.setOnLongClickListener(v -> {
+            showLensPicker();
+            return true;
+        });
+        FrameLayout.LayoutParams fl = new FrameLayout.LayoutParams(dp(50), dp(50), Gravity.END | Gravity.CENTER_VERTICAL);
+        fl.rightMargin = dp(32);
+        controls.addView(flipBtn, fl);
+        bottom.addView(controls, new LinearLayout.LayoutParams(-1, dp(104)));
         root.addView(bottom, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
+
+        sheetHost = new FrameLayout(this);
+        sheetHost.setVisibility(View.GONE);
+        root.addView(sheetHost, new FrameLayout.LayoutParams(-1, -1));
+
         setContentView(root);
 
         root.setOnApplyWindowInsetsListener((v, ins) -> {
             Insets i = ins.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-            topBar.setPadding(dp(8), i.top + dp(10), dp(8), dp(22));
-            bottom.setPadding(dp(14), dp(24), dp(14), i.bottom + dp(4));
-            statusLp.topMargin = i.top + dp(66);
+            insetTop = i.top;
+            insetBottom = i.bottom;
+            topBar.setPadding(dp(12), i.top + dp(6), dp(12), dp(6));
+            bottom.setPadding(0, dp(18), 0, i.bottom + dp(4));
+            statusLp.topMargin = i.top + dp(60);
             statusText.setLayoutParams(statusLp);
+            layoutPreview();
             return ins;
+        });
+        root.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            if (b - t != ob - ot || r - l != or - ol) layoutPreview();
         });
         refreshParamUi();
         refreshChips();

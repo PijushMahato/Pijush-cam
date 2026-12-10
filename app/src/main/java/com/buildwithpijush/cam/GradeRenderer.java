@@ -46,6 +46,7 @@ final class GradeRenderer {
             "uniform vec2 uTexel;\n" +
             "uniform vec2 uOrigin;\n" +
             "uniform vec2 uImage;\n" +
+            "uniform vec2 uAssist;\n" +
             "varying vec2 vTex;\n" +
             "vec3 toYcc(vec3 c) {\n" +
             "  float y = dot(c, vec3(0.299, 0.587, 0.114));\n" +
@@ -76,6 +77,15 @@ final class GradeRenderer {
             "}\n" +
             "void main() {\n" +
             "  vec3 c = texture2D(uTex, vTex).rgb;\n" +
+            "  float peak = 0.0;\n" +
+            "  if (uAssist.y > 0.5) {\n" +
+            "    // focus peaking: luma gradient of the clean image, 2-texel reach\n" +
+            "    vec3 lw = vec3(0.299, 0.587, 0.114);\n" +
+            "    vec2 t2 = uTexel * 1.5;\n" +
+            "    float gx = dot(texture2D(uTex, vTex + vec2(t2.x, 0.0)).rgb - texture2D(uTex, vTex - vec2(t2.x, 0.0)).rgb, lw);\n" +
+            "    float gy = dot(texture2D(uTex, vTex + vec2(0.0, t2.y)).rgb - texture2D(uTex, vTex - vec2(0.0, t2.y)).rgb, lw);\n" +
+            "    peak = smoothstep(0.16, 0.30, abs(gx) + abs(gy));\n" +
+            "  }\n" +
             "  if (uDenoise == 0.0 && uSharpen < 0.0) {\n" +
             "    // cheap soften for live 4K video: 4 diagonal taps\n" +
             "    vec3 b = texture2D(uTex, vTex + uTexel).rgb + texture2D(uTex, vTex - uTexel).rgb\n" +
@@ -125,7 +135,15 @@ final class GradeRenderer {
             "    c += nz * uGrain * 0.12 * (1.0 - abs(l * 2.0 - 1.0) * 0.7);\n" +
             "  }\n" +
             "  if (uBars > 0.0 && abs(g.y) > uBars) c = vec3(0.0);\n" +
-            "  gl_FragColor = vec4(clamp(c, 0.0, 1.0), 1.0);\n" +
+            "  c = clamp(c, 0.0, 1.0);\n" +
+            "  if (uAssist.x > 0.5) {\n" +
+            "    // zebra: diagonal stripes over almost-clipped highlights\n" +
+            "    float l = dot(c, vec3(0.2126, 0.7152, 0.0722));\n" +
+            "    float st = step(0.5, fract((gl_FragCoord.x + gl_FragCoord.y) / 14.0));\n" +
+            "    if (l > 0.96) c = mix(c, vec3(st * 0.15), 0.75 * st + 0.1);\n" +
+            "  }\n" +
+            "  if (peak > 0.0) c = mix(c, vec3(1.0, 0.18, 0.12), peak);\n" +
+            "  gl_FragColor = vec4(c, 1.0);\n" +
             "}\n";
 
     static String fragment(boolean external, int radius) {
@@ -148,9 +166,11 @@ final class GradeRenderer {
         float bars;         // 0 = none, else |y| limit (2.39:1 letterbox)
         float originX, originY;   // where this viewport sits in the full image (tiles)
         float imageW, imageH;     // full image size; 0 = viewport size
+        boolean zebra, peaking;   // preview-only exposure / focus assists
 
         void clearFx() {
             lut = false;
+            zebra = peaking = false;
             denoise = sharpen = grain = vignette = bars = 0f;
             step = 1f;
             originX = originY = imageW = imageH = 0f;
@@ -160,7 +180,7 @@ final class GradeRenderer {
     private final boolean external;
     private final int program;
     private final int aPos, aTex, uTexMatrix, uTex, uLut, uLutOn, uLutN, uDenoise, uSharpen, uStep, uGrain, uVignette,
-            uTime, uBars, uTexel, uOrigin, uImage;
+            uTime, uBars, uTexel, uOrigin, uImage, uAssist;
     private final FloatBuffer pos, tex;
     private int lutTex = 0;
     private int lutN = 0;
@@ -186,6 +206,7 @@ final class GradeRenderer {
         uTexel = GLES20.glGetUniformLocation(program, "uTexel");
         uOrigin = GLES20.glGetUniformLocation(program, "uOrigin");
         uImage = GLES20.glGetUniformLocation(program, "uImage");
+        uAssist = GLES20.glGetUniformLocation(program, "uAssist");
         pos = floats(new float[]{-1, -1, 1, -1, -1, 1, 1, 1});
         tex = floats(new float[]{0, 0, 1, 0, 0, 1, 1, 1});
     }
@@ -237,6 +258,7 @@ final class GradeRenderer {
         GLES20.glUniform2f(uTexel, p.texelX, p.texelY);
         GLES20.glUniform2f(uOrigin, p.originX, p.originY);
         GLES20.glUniform2f(uImage, p.imageW > 0 ? p.imageW : viewW, p.imageH > 0 ? p.imageH : viewH);
+        GLES20.glUniform2f(uAssist, p.zebra ? 1f : 0f, p.peaking ? 1f : 0f);
         GLES20.glUniformMatrix4fv(uTexMatrix, 1, false, texMatrix, 0);
         GLES20.glEnableVertexAttribArray(aPos);
         GLES20.glVertexAttribPointer(aPos, 2, GLES20.GL_FLOAT, false, 8, pos);
